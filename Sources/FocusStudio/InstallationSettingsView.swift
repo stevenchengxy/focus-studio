@@ -85,7 +85,7 @@ final class AppInstallationCoordinator: ObservableObject {
                 if ownerPID != currentProcess.processIdentifier,
                    let owner = installedCopies.first(where: { $0.processIdentifier == ownerPID }) {
                     owner.activate(options: [.activateAllWindows])
-                    NSApp.terminate(nil)
+                    AppTermination.request()
                     return
                 }
                 // A handed-off installer owns no workspace or control server.
@@ -109,7 +109,7 @@ final class AppInstallationCoordinator: ObservableObject {
             } else if sender != nil {
                 // Launch Services returned a translocated target. Its caller
                 // will display the error; never send it back into setup again.
-                NSApp.terminate(nil)
+                AppTermination.request()
                 return
             }
             await refresh()
@@ -117,7 +117,7 @@ final class AppInstallationCoordinator: ObservableObject {
                AppInstallationLaunchPolicy.canReuse(source: current, installed: installed, copies: discovered) {
                 do {
                     try await openCanonicalApplication()
-                    NSApp.terminate(nil)
+                    AppTermination.request()
                     return
                 } catch {
                     // If an identical preexisting target was translocated, the
@@ -208,7 +208,7 @@ final class AppInstallationCoordinator: ObservableObject {
                 statusMessage = "Opening installed copy…"
                 try await openCanonicalApplication()
                 isWorking = false
-                NSApp.terminate(nil)
+                AppTermination.request()
                 return
             }
             let newest = ([inventory.0] + inventory.1).max { $0.release < $1.release }!
@@ -247,7 +247,7 @@ final class AppInstallationCoordinator: ObservableObject {
             }
             try await openCanonicalApplication(didInstall: result.didInstall, cleanupSource: sourceIsInApplications)
             isWorking = false
-            NSApp.terminate(nil)
+            AppTermination.request()
         } catch is CancellationError {
             statusMessage = nil
         } catch {
@@ -327,7 +327,7 @@ struct InstallationStartupView: View {
                             .foregroundStyle(.secondary)
                     }
                     HStack {
-                        Button("Quit", role: .cancel) { NSApp.terminate(nil) }
+                        Button("Quit", role: .cancel) { AppTermination.request() }
                         Spacer()
                         Button(LocalizedStringKey(installation.primaryActionTitle)) {
                             Task { await installation.performPrimaryAction(isBusyNow: isBusyNow) }

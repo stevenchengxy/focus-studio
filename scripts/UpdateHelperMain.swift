@@ -26,15 +26,10 @@ enum FocusStudioUpdateHelper {
 
         let files = FileManager.default
         let installer = AppInstaller(destination: target, searchDirectories: [], isRunning: AppUpdateInstaller.isRunning)
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(90))
-        while kill(pid, 0) == 0 {
-            if clock.now >= deadline {
-                try? files.removeItem(at: directory)
-                showError("Focus Studio is still open. Check for updates again when you are ready to restart.")
-                exit(1)
-            }
-            try? await Task.sleep(for: .milliseconds(100))
+        guard (try? await AppUpdateInstaller.waitForParentToExit(pid)) == true else {
+            try? files.removeItem(at: directory)
+            showError("Focus Studio is still open. Check for updates again when you are ready to restart.")
+            exit(1)
         }
         do {
             try await replacement.replace(installer: installer, launch: AppUpdateInstaller.openInstalledApp)
