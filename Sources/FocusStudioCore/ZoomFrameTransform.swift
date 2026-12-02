@@ -67,7 +67,8 @@ public struct ZoomFrameTransform {
     /// Keep the greatest part of the authored pose that still shows the hotspot.
     public init(state: ZoomState, width: Double, height: Double, keepingVisible point: CGPoint?) {
         self.init(state: state, width: width, height: height)
-        guard let point, state.rotationRadians != 0 || state.offsetX != 0 || state.offsetY != 0 else { return }
+        guard let point, point.x.isFinite, point.y.isFinite,
+              state.rotationRadians != 0 || state.offsetX != 0 || state.offsetY != 0 else { return }
         func transform(at weight: Double) -> Self {
             var pose = state
             pose.rotationRadians *= weight
@@ -77,14 +78,18 @@ public struct ZoomFrameTransform {
         }
         let level = transform(at: 0)
         let levelPoint = level.mappedPoint(x: point.x, y: point.y)
-        guard (0...1).contains(levelPoint.x), (0...1).contains(levelPoint.y) else { return }
-        // At the exact source edge even a level camera has zero padding.
-        let marginX = min(0.03, levelPoint.x, 1 - levelPoint.x)
-        let marginY = min(0.03, levelPoint.y, 1 - levelPoint.y)
+        // A lagging pan can leave the pointer just outside the level frame.
+        // Allow that existing overflow, but do not increase it. This keeps the
+        // same visibility constraint as the pointer moves across the edge.
+        func allowedAxis(_ coordinate: CGFloat) -> ClosedRange<CGFloat> {
+            let epsilon: CGFloat = 1e-9
+            return (min(0.03, coordinate) - epsilon)...(max(0.97, coordinate) + epsilon)
+        }
+        let allowedX = allowedAxis(levelPoint.x)
+        let allowedY = allowedAxis(levelPoint.y)
         func keepsHotspot(_ transform: Self) -> Bool {
             let mapped = transform.mappedPoint(x: point.x, y: point.y)
-            return mapped.x >= marginX && mapped.x <= 1 - marginX
-                && mapped.y >= marginY && mapped.y <= 1 - marginY
+            return allowedX.contains(mapped.x) && allowedY.contains(mapped.y)
         }
         guard !keepsHotspot(self) else { return }
         var lower = 0.0, upper = 1.0

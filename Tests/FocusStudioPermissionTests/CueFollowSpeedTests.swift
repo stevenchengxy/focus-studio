@@ -16,15 +16,24 @@ func cueFollowSpeedFailures() -> [String] {
     var newer = ZoomSegment(start: 1, end: 4, targetX: 0.5, targetY: 0.5, scale: 2,
                             zoomEaseIn: 1, zoomEaseOut: 1, zoomFollowSpeed: 2)
 
-    // Measure the first camera step for an identical pointer movement in the
-    // middle of each cue and halfway across both directions of the handoff.
-    func checkResponse(at time: Double, rate: Double) {
+    // Measure the first committed camera step at a specific point in the
+    // handoff. Calibrate the confirmation delay on the same timeline grid.
+    func stepTrack(at time: Double, cues: [ZoomSegment]) -> [CursorFollow.Sample] {
         let cursor = [CursorSample(time: 0, x: 0.5, y: 0.5), CursorSample(time: time, x: 0.68, y: 0.5)]
-        let track = CursorFollow.offsets(duration: 5, segments: [newer, older], settings: settings,
-                                         cursor: cursor, strength: 1)
-        let target = 0.18 - 0.25 * CursorFollow.softZone
-        let expected = target * -expm1(-rate / (CursorFollow.sampleRate * CursorFollow.response))
-        expect(abs(CursorFollow.offset(at: time, samples: track).dx - expected) < 1e-9,
+        return CursorFollow.offsets(duration: 5, segments: cues, settings: settings,
+                                    cursor: cursor, strength: 1)
+    }
+    let firstMotion = stepTrack(at: 1, cues: [older]).first { $0.dx > 1e-12 }
+    guard let firstMotion else { return ["Cue follow speed: a persistent move never started panning"] }
+    let confirmationFrames = Int(((firstMotion.time - 1) * CursorFollow.sampleRate).rounded())
+    func checkResponse(at time: Double, rate: Double) {
+        let moveFrame = Int((time * CursorFollow.sampleRate).rounded()) - confirmationFrames
+        let moveTime = Double(moveFrame) / CursorFollow.sampleRate
+        var fixed = older
+        fixed.zoomFollowSpeed = rate
+        let expected = CursorFollow.offset(at: time, samples: stepTrack(at: moveTime, cues: [fixed])).dx
+        let actual = CursorFollow.offset(at: time, samples: stepTrack(at: moveTime, cues: [newer, older])).dx
+        expect(expected > 0 && abs(actual - expected) < 1e-9,
                "expected \(rate)× camera response at \(time)s")
     }
     checkResponse(at: 0.5, rate: 0.25)
@@ -58,12 +67,14 @@ func cueFollowSpeedFailures() -> [String] {
     let editedPath = EditedTimelineMotion.cursorPath(samples: cutPath, clicks: [], duration: 5, cutTimes: cuts, sigma: 0)
     let edited = EditedTimelineMotion.followOffsets(duration: 5, segments: [laterCue, earlierCue],
         settings: settings, cursor: editedPath, strength: 1, cutTimes: cuts)
-    expect(CursorFollow.offset(at: cut.nextDown, samples: edited).dx > 0.07 &&
+    expect(CursorFollow.offset(at: cut.nextDown, samples: edited).dx > 0.02 &&
            CursorFollow.offset(at: cut, samples: edited).dx == 0, "a splice resets inertia exactly on its own frame")
     let firstTick = (cut * CursorFollow.sampleRate).rounded(.up) / CursorFollow.sampleRate
     expect(edited.contains { $0.time == firstTick }, "fractional cuts retain the global camera sample grid")
-    let midpointStep = (0.18 - 0.25 * CursorFollow.softZone) * -expm1(-1.125 / (60 * CursorFollow.response))
-    expect(abs(CursorFollow.offset(at: 1.5, samples: edited).dx - midpointStep) < 1e-9,
+    let uninterrupted = stepTrack(at: 1.5, cues: [laterCue, earlierCue])
+    let sharedTime = 1.75
+    let expectedAfterCut = CursorFollow.offset(at: sharedTime, samples: uninterrupted).dx
+    expect(expectedAfterCut > 0 && abs(CursorFollow.offset(at: sharedTime, samples: edited).dx - expectedAfterCut) < 1e-9,
            "overlapping zooms retain their authored order and half-finished handoff across a cut")
     expect(edited.filter { (emptyShot..<nextShot).contains($0.time) }.allSatisfy { $0.dx == 0 && $0.dy == 0 },
            "a shot without pointer data cannot borrow motion from the previous clip")

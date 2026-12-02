@@ -326,10 +326,94 @@ public enum CursorFollow {
 
     public static let sampleRate = 60.0
     /// Distances from the viewport centre, as a fraction of its visible half-width/height.
-    public static let softZone = 0.42
+    public static let softZone = 0.52
     public static let hardZone = 0.76
-    /// Time constant for ordinary tracking. The outer band limits lag on fast moves.
+    /// Spring time constant when settling onto a stationary target.
     public static let response = 0.052
+
+    /// Decide where to frame independently on each axis. A confirmed pan leaves
+    /// space between the resting pointer and the next trigger. A reversal within
+    /// that space can move the arrow freely while the shot stays put.
+    private struct FramingAxis {
+        var position = 0.0
+        private var target = 0.0
+        private var velocity = 0.0
+        private var direction = 0.0
+        private var lastAdvance = 0.0
+        private var pendingDirection = 0.0
+        private var pendingSince = 0.0
+        private var previousPointer: Double?
+        private var catchingJump = false
+
+        mutating func hold(at value: Double) {
+            self = FramingAxis()
+            position = value
+            target = value
+        }
+
+        mutating func track(_ pointer: Double, half: Double, margin: Double, limit: Double,
+                            bounds: ClosedRange<Double>, time: Double, dt: Double, speed: Double) {
+            target = target.clamped(to: bounds)
+            // A sparse observation can jump more than 10% of the viewport in
+            // a single camera sample. Give it time to persist before treating
+            // it as a new destination, even if it landed off screen.
+            if abs(pointer - position) <= half * limit {
+                catchingJump = false
+            } else if !catchingJump && abs(pointer - (previousPointer ?? position)) > half * 0.20 {
+                catchingJump = true
+                direction = 0
+                pendingDirection = 0
+            }
+            previousPointer = pointer
+
+            // Measure intent against the planned composition, so the same
+            // gesture makes one decision even at a slow user-selected pan speed.
+            let distance = pointer - target
+            let side = distance < 0 ? -1.0 : 1.0
+            if abs(distance) > half * (margin + 0.06) {
+                if pendingDirection != side {
+                    pendingDirection = side
+                    pendingSince = time
+                }
+                let confirmation = abs(distance) >= half * limit ? (catchingJump ? 0.06 : 0) : 0.12
+                if time - pendingSince >= confirmation {
+                    direction = side
+                }
+            } else {
+                pendingDirection = 0
+            }
+            if direction != 0 {
+                let proposal = (pointer - direction * half * margin).clamped(to: bounds)
+                if direction * (proposal - target) > 0 {
+                    target = proposal
+                    lastAdvance = time
+                } else if time - lastAdvance >= 0.10 {
+                    direction = 0
+                }
+            }
+
+            // Integrate a critically damped spring exactly for this sample.
+            // Give travel a gentle lead-in, then converge promptly at rest.
+            let settled = TimelineMath.smootherStep((time - lastAdvance) / 0.25)
+            let response = 0.11 + (CursorFollow.response - 0.11) * settled
+            let omega = (catchingJump ? max(speed, 0.75) : speed) / response
+            let decay = exp(-omega * dt)
+            let error = position - target
+            let slope = velocity + omega * error
+            let spring = target + (error + slope * dt) * decay
+            let eased = spring.clamped(to: min(position, target)...max(position, target))
+            velocity = (velocity - omega * slope * dt) * decay
+            if eased != spring { velocity = 0 }
+
+            let edge = eased.clamped(to: (pointer - half * limit)...(pointer + half * limit))
+            // Blend into the edge constraint and carry that velocity into the
+            // next spring step. A hard projection here kinks a steady sweep.
+            let safe = catchingJump ? eased : eased + (edge - eased) * -expm1(-dt * 72)
+            if safe != eased { velocity = (safe - position) / dt }
+            position = safe.clamped(to: bounds)
+            if position != safe { velocity = 0 }
+        }
+    }
 
     public static func offsets(
         duration: Double,
@@ -371,7 +455,7 @@ public enum CursorFollow {
         // more of the authored framing. The default gets full travel at the
         // edges; stronger settings start panning closer to the centre.
         let travel = min(1, strength / ProjectSettings.defaultZoomFollowsCursor)
-        var x = 0.0, y = 0.0
+        var x = FramingAxis(), y = FramingAxis()
         var previous = ZoomState()
         var startPointer: CGPoint?
         var movedDuringTransition = false
@@ -398,10 +482,12 @@ public enum CursorFollow {
             while nextCut < cuts.count, cuts[nextCut] <= time { nextCut += 1 }
             let available = cursorIsAvailable?(time) ?? true
             if crossedCut || !available || zoom.scale <= 1.001 {
-                x = 0; y = 0; startPointer = nil; movedDuringTransition = false; followSince = nil
+                x = FramingAxis(); y = FramingAxis(); startPointer = nil; movedDuringTransition = false; followSince = nil
             }
             if available && zoom.scale > 1.001 && !crossedCut {
                 let half = 0.5 / zoom.scale
+                let xBounds = (half - zoom.centerX)...(1 - half - zoom.centerX)
+                let yBounds = (half - zoom.centerY)...(1 - half - zoom.centerY)
                 let sampled = TimelineMath.cursorPosition(at: time, samples: cursor, interpolate: settings.cursorAnimation != .none)
                 let pointer = sampled.flatMap { sourceCrop.croppedPoint(x: $0.x, y: $0.y) }
                 let transitioning = zoom.progress < 0.999
@@ -425,30 +511,23 @@ public enum CursorFollow {
                     let release = zoom.scale < previous.scale
                         ? (zoom.scale - 1) / (previous.scale - 1)
                         : exp(-dt / 0.15)
-                    x *= release
-                    y *= release
+                    x.hold(at: (x.position * release).clamped(to: xBounds))
+                    y.hold(at: (y.position * release).clamped(to: yBounds))
                 } else if let pointer {
                     if followSince == nil { followSince = time }
                     let engage = TimelineMath.smootherStep((time - (followSince ?? time)) / 0.10)
-                    let mix = -expm1(-dt / (response / followSpeed))
-                    func track(_ offset: Double, pointer: Double, base: Double) -> Double {
-                        let delta = (pointer - base) * travel
-                        // The dead zone moves with the actual framing. A small
-                        // reversal or a settled hover therefore leaves it still.
-                        let desired = offset.clamped(to: (delta - half * margin)...(delta + half * margin))
-                        let eased = offset + (desired - offset) * mix
-                        let guarded = eased.clamped(to: (delta - half * limit)...(delta + half * limit))
-                        return offset + (guarded - offset) * engage
-                    }
-                    x = track(x, pointer: pointer.x, base: zoom.centerX)
-                    y = track(y, pointer: pointer.y, base: zoom.centerY)
+                    x.track((pointer.x - zoom.centerX) * travel, half: half, margin: margin, limit: limit,
+                            bounds: xBounds, time: time, dt: dt * engage, speed: followSpeed)
+                    y.track((pointer.y - zoom.centerY) * travel, half: half, margin: margin, limit: limit,
+                            bounds: yBounds, time: time, dt: dt * engage, speed: followSpeed)
+                } else {
+                    // A cropped-out pointer supplies no evidence for a pending pan.
+                    x.hold(at: x.position.clamped(to: xBounds))
+                    y.hold(at: y.position.clamped(to: yBounds))
+                    followSince = nil
                 }
-                // Store only camera travel the image can actually show. Latent
-                // offsets behind a source edge otherwise delay a reversal.
-                x = x.clamped(to: (half - zoom.centerX)...(1 - half - zoom.centerX))
-                y = y.clamped(to: (half - zoom.centerY)...(1 - half - zoom.centerY))
             }
-            result.append(Sample(time: time, dx: x, dy: y))
+            result.append(Sample(time: time, dx: x.position, dy: y.position))
             previous = zoom
         }
         return result

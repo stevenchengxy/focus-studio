@@ -73,6 +73,7 @@ enum FocusStudioE2E {
                 let source = outputDirectory.appendingPathComponent("cursor-motion-source.mp4")
                 try? FileManager.default.removeItem(at: source)
                 try await SyntheticGridVideoWriter.write(spec, to: source)
+                try await validateCameraFraming(outputDirectory: outputDirectory)
                 try await CursorMotionValidation.run(sourceURL: source,
                     width: spec.width, height: spec.height, duration: spec.duration,
                     frameRate: spec.frameRate, outputDirectory: outputDirectory)
@@ -146,6 +147,7 @@ enum FocusStudioE2E {
             try await PauseRecordingValidation.run(sourceURL: sourceURL, outputDirectory: outputDirectory)
             try await validateZoomTimingRendering(project: project, outputDirectory: outputDirectory)
             try await validateSegmentFollowSpeed(project: project, outputDirectory: outputDirectory)
+            try await validateCameraFraming(outputDirectory: outputDirectory)
             try await validateZoomMotionPresetRendering(project: project, outputDirectory: outputDirectory)
             try await validateRegionEffectRendering(project: project, outputDirectory: outputDirectory)
             let chapterCaptionDifference = try await validateChapterCaptionRendering(
@@ -1557,6 +1559,90 @@ enum FocusStudioE2E {
         try require(CGImageDestinationFinalize(destination), "could not save click feedback review frame")
     }
 
+    /// Measure camera movement from a fixed purple heading in the actual frames.
+    /// The visible pointer moves independently of that landmark throughout.
+    private static func validateCameraFraming(outputDirectory: URL) async throws {
+        var spec = SyntheticVideoSpecification()
+        spec.duration = 6
+        spec.includesAudio = false
+        spec.stationaryCard = true
+        let source = outputDirectory.appendingPathComponent("camera-framing-source.mp4")
+        try? FileManager.default.removeItem(at: source)
+        try await SyntheticGridVideoWriter.write(spec, to: source)
+        var settings = ProjectSettings()
+        settings.backgroundStyle = .none
+        settings.padding = 0
+        settings.motionBlur = 0
+        settings.frameRate = spec.frameRate
+        settings.exportWidth = spec.width
+        settings.cursorAnimation = .none
+        settings.hideIdleCursor = false
+        let samples = (0...Int(spec.duration * 120)).map { index -> CursorSample in
+            let t = Double(index) / 120
+            let x: Double
+            if t < 2 {
+                let hover = 0.5 + 0.055 * sin(2 * .pi * t)
+                // A brief excursion well beyond the original dead zone, then back.
+                let probe = max(0, min(1, (0.05 - abs(t - 1)) / 0.02))
+                x = hover + (0.68 - hover) * probe
+            } else {
+                let u = min(1, (t - 2) / 1.5)
+                x = 0.5 + 0.29 * u + (t > 4.5 ? 0.007 * sin(2 * .pi * (t - 4.5)) : 0)
+            }
+            return CursorSample(time: t, x: x, y: 0.5, isDragging: false)
+        }
+        let zoom = ZoomSegment(start: 0, end: spec.duration, targetX: 0.5, targetY: 0.5,
+                               scale: 2, isInstant: true)
+        let project = RecordingProject(title: "Camera framing", sourceVideoPath: source.path,
+            duration: spec.duration, sourceWidth: spec.width, sourceHeight: spec.height,
+            cursorSamples: samples, zoomSegments: [zoom], settings: settings)
+        let preview = makeImageGenerator(for: try await ProjectVideoRenderer.prepare(project: project))
+        let movie = outputDirectory.appendingPathComponent("camera-framing.mp4")
+        _ = try await ProjectVideoRenderer.export(project: project, to: movie)
+        let encoded = AVAssetImageGenerator(asset: AVURLAsset(url: movie))
+        encoded.requestedTimeToleranceBefore = .zero
+        encoded.requestedTimeToleranceAfter = .zero
+
+        func titleCenter(_ image: CGImage) throws -> Double {
+            // A horizontal scan through the middle of the title avoids its
+            // antialiased corners and preserves full output-pixel resolution.
+            let row = CGRect(x: 0, y: image.height * 4 / 5, width: image.width, height: 3)
+            guard let strip = image.cropping(to: row) else { throw E2EError.assertionFailed("missing title row") }
+            let pixels = sampledPixels(strip, width: image.width, height: 1)
+            let purple = (0..<image.width).filter { x in
+                let r = Int(pixels[x * 4]), g = Int(pixels[x * 4 + 1]), b = Int(pixels[x * 4 + 2])
+                return b > 160 && b > r + 55 && b > g + 65
+            }
+            guard purple.count > 100, let first = purple.first, let last = purple.last else {
+                throw E2EError.assertionFailed("camera framing landmark is outside the rendered frame")
+            }
+            return Double(first + last) / 2
+        }
+        var positions: [Double] = [], maxMismatch = 0.0
+        for index in 0..<Int(spec.duration * Double(spec.frameRate)) {
+            let time = CMTime(value: Int64(index), timescale: Int32(spec.frameRate))
+            let renderedX = try titleCenter(try await encoded.image(at: time).image)
+            let previewX = try titleCenter(try await preview.image(at: time).image)
+            maxMismatch = max(maxMismatch, abs(renderedX - previewX))
+            positions.append(renderedX)
+        }
+        let quiet = positions[spec.frameRate / 2..<2 * spec.frameRate]
+        let settled = positions[(9 * spec.frameRate / 2)...]
+        let pan = positions[(2 * spec.frameRate)...(9 * spec.frameRate / 2)]
+        let steps = zip(pan, pan.dropFirst()).map { $0 - $1 }
+        let peakAcceleration = zip(steps, steps.dropFirst()).map { abs($1 - $0) }.max()!
+        let quietDrift = quiet.max()! - quiet.min()!, settledDrift = settled.max()! - settled.min()!
+        let travel = pan.first! - pan.last!, peak = steps.max()!
+        print(String(format: "Camera framing: local drift %.2f px, pan %.2f px, peak %.2f px/frame, peak acceleration %.2f px/frame², settled drift %.2f px, preview/export max difference %.2f px",
+                     quietDrift, travel, peak, peakAcceleration, settledDrift, maxMismatch))
+        try require(maxMismatch <= 2, "preview and export disagree on camera framing")
+        try require(quietDrift <= 2, "a short cursor excursion moved the camera")
+        // The test sweep moves 15.5 output px/frame at this zoom and frame rate.
+        try require(travel > 100 && steps.min()! >= -2, "sustained travel must produce a one-way pan")
+        try require(peak < 21 && peakAcceleration < 9, "camera jumps while catching up to a steady sweep")
+        try require(settledDrift <= 2, "small adjustments at the destination moved the camera")
+    }
+
     private static func validateSegmentFollowSpeed(project: RecordingProject, outputDirectory: URL) async throws {
         var original = project
         original.settings.backgroundStyle = .none
@@ -1592,9 +1678,14 @@ enum FocusStudioE2E {
         let encoded = AVAssetImageGenerator(asset: AVURLAsset(url: url))
         encoded.requestedTimeToleranceBefore = .zero
         encoded.requestedTimeToleranceAfter = .zero
-        // Both shots contain the same pointer sweep. Only the second has an override.
-        for index: Int64 in [15, 17, 44, 46, 56] {
-            let time = CMTime(value: index, timescale: 24)
+        // At the viewport edge both speeds can produce the same framing.
+        // Check the whole cue for sustained visible motion at its own speed.
+        let selected = edited.zoomSegments[1]
+        let rate = edited.settings.frameRate
+        let frameCount = Int64(ceil(edited.duration * Double(rate)))
+        var changedFrames: [Int64] = []
+        for index in 0..<frameCount {
+            let time = CMTime(value: index, timescale: Int32(rate))
             let before = try await originalPreview.image(at: time).image
             let after = try await editedPreview.image(at: time).image
             let reset = try await clearedPreview.image(at: time).image
@@ -1604,12 +1695,14 @@ enum FocusStudioE2E {
             try require(imageDifference(after, movie).meanAbsolute < 3,
                         "segment follow speed must match between preview and export at frame \(index)")
             let change = imageDifference(before, after).meanAbsolute
-            if index == 44 || index == 46 {
-                try require(change > 3, "a slower follow speed must visibly affect the selected segment")
+            if (selected.start..<selected.end).contains(time.seconds) {
+                if change > 3 { changedFrames.append(index) }
             } else {
                 try require(change < 0.001, "a segment follow speed must not affect the other shot or the overview")
             }
         }
+        try require(zip(changedFrames, changedFrames.dropFirst()).contains { $1 == $0 + 1 },
+                    "a slower follow speed must visibly affect consecutive frames of the selected segment")
     }
 
     private static func validateZoomTimingRendering(project: RecordingProject, outputDirectory: URL) async throws {
@@ -2473,6 +2566,7 @@ private struct SyntheticVideoSpecification {
     let frameRate = 24
     var duration = 2.4
     var includesAudio = true
+    var stationaryCard = false
     let audioSampleRate = 48_000
 }
 
@@ -2541,7 +2635,7 @@ private enum SyntheticGridVideoWriter {
             }
             drawGrid(
                 into: pixelBuffer,
-                frameIndex: frameIndex,
+                frameIndex: specification.stationaryCard ? frameCount / 2 : frameIndex,
                 frameCount: frameCount,
                 width: specification.width,
                 height: specification.height

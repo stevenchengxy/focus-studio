@@ -122,6 +122,30 @@ func zoomMotionFailures() -> [String] {
             }
         }
     }
+    // A pointer wobbling less than one source pixel across a panning frame's
+    // edge used to toggle an entire slide or tilt. Measure a fixed feature in
+    // the footage so this bounds actual camera travel, not pointer travel.
+    let frameWidth = 1920.0, frameHeight = 1080.0
+    for pose in [
+        ZoomState(scale: 2, centerX: 0.53, centerY: 0.51, offsetX: 0.05, offsetY: 0.01),
+        ZoomState(scale: 2, centerX: 0.53, centerY: 0.51, rotationRadians: 0.052, offsetX: 0.016, offsetY: -0.012)
+    ] {
+        let rightEdge = pose.centerX + 0.5 / pose.scale
+        func camera(_ x: Double) -> ZoomFrameTransform {
+            ZoomFrameTransform(state: pose, width: frameWidth, height: frameHeight,
+                               keepingVisible: CGPoint(x: x, y: pose.centerY))
+        }
+        let inside = camera(rightEdge - 0.0002).mappedPoint(x: pose.centerX, y: pose.centerY)
+        let outside = camera(rightEdge + 0.0002).mappedPoint(x: pose.centerX, y: pose.centerY)
+        expect(hypot((outside.x - inside.x) * frameWidth, (outside.y - inside.y) * frameHeight) < 1,
+               "a subpixel pointer movement across the level frame edge must not snap the footage")
+        let authored = ZoomFrameTransform(state: pose, width: frameWidth, height: frameHeight)
+        expect(camera(pose.centerX + 0.01).affineTransform == authored.affineTransform,
+               "a safely framed moving pointer must keep the exact authored pose")
+        let leftEdge = pose.centerX - 0.5 / pose.scale
+        expect(camera(leftEdge - 0.0002).affineTransform == authored.affineTransform,
+               "a preset that brings an outside pointer back into view must keep its full pose")
+    }
     if let encoded = try? JSONEncoder().encode(presetZoom),
        var legacy = (try? JSONSerialization.jsonObject(with: encoded)) as? [String: Any] {
         legacy.removeValue(forKey: "motionPreset")

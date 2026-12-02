@@ -196,28 +196,85 @@ func cursorStabilityFailures() -> [String] {
     expect(abs(CursorFollow.offset(at: 3, samples: entering).dx) < 1e-12,
            "camera following returns fully to overview after the authored exit")
 
-    // One measured move inside the outer safety band, after the camera has
-    // engaged. Compare its response while keeping the shot and pointer fixed.
+    // A brief detour outside the quiet zone can still be inside the visible
+    // frame. Returning within 50 ms must leave both axes exactly where they
+    // started, even after several attempts. A sustained move takes the shot.
+    var rawSettings = settings
+    rawSettings.cursorAnimation = .none
+    let pointing: [CursorSample] = [
+        .init(time: 0, x: 0.5, y: 0.5),
+        .init(time: 0.50, x: 0.68, y: 0.5), .init(time: 0.55, x: 0.5, y: 0.5),
+        .init(time: 0.72, x: 0.32, y: 0.5), .init(time: 0.77, x: 0.5, y: 0.5),
+        .init(time: 0.95, x: 0.5, y: 0.32), .init(time: 1.00, x: 0.5, y: 0.5),
+        .init(time: 1.08, x: 0.95, y: 0.5), .init(time: 1.11, x: 0.5, y: 0.5),
+        .init(time: 1.20, x: 0.68, y: 0.5)
+    ]
+    for strength in [settings.resolvedZoomFollowsCursor, 1.0] {
+        let manual = CursorFollow.offsets(duration: 3, segments: zooms, settings: rawSettings,
+                                          cursor: pointing, strength: strength)
+        expect(manual.filter { $0.time < 1.2 }.allSatisfy { $0.dx == 0 && $0.dy == 0 },
+               "short lateral and vertical excursions must not ratchet the frame at strength \(strength)")
+        expect(CursorFollow.offset(at: 2, samples: manual).dx > 0.02 && manual.allSatisfy { $0.dy == 0 },
+               "remaining at a new control moves the horizontal framing without vertical drift")
+        let traced = InteractionCursorFollow.offsets(duration: 3, segments: zooms, settings: rawSettings,
+                                                     cursor: pointing, strength: strength)
+        expect(traced == manual, "manual and execution traces make the same decision on identical visible motion")
+    }
+    let relocated = pointing + (0...36).map { index in
+        CursorSample(time: 2.0 + Double(index) / 60,
+                     x: 0.68 + 0.009 * sin(Double(index) / 4), y: 0.5)
+    }
+    let relocatedTrack = CursorFollow.offsets(duration: 3, segments: zooms, settings: rawSettings,
+                                              cursor: relocated, strength: 1)
+    let finishedPan = CursorFollow.offset(at: 2, samples: relocatedTrack).dx
+    expect(relocatedTrack.filter { (2...2.6).contains($0.time) }.allSatisfy { abs($0.dx - finishedPan) < 0.00025 },
+           "small movements around a newly acquired control hold the settled background within one output pixel at 1080p")
+
+    let jump = [CursorSample(time: 0, x: 0.5, y: 0.5), CursorSample(time: 1, x: 0.9, y: 0.5)]
+    let catchup = CursorFollow.offsets(duration: 3, segments: zooms, settings: rawSettings, cursor: jump, strength: 1)
+    let catchupSteps = catchup.filter { (0.95...1.5).contains($0.time) }
+    let reached = CursorFollow.offset(at: 1.5, samples: catchup).dx
+    expect(reached > 0.16 && zip(catchupSteps, catchupSteps.dropFirst()).allSatisfy {
+        $1.dx >= $0.dx && $1.dx - $0.dx < 0.10
+    }, "a pointer jump to the far side prompts a progressive pan without a large single-frame background jump")
+
+    // A pending excursion on the previous shot cannot help one in the next
+    // shot reach the delay. The non-grid cut also exercises independent shots.
+    let discontinuity = 0.581
+    let acrossCut: [CursorSample] = [
+        .init(time: 0, x: 0.5, y: 0.5), .init(time: 0.50, x: 0.68, y: 0.5),
+        .init(time: discontinuity, x: 0.68, y: 0.5), .init(time: 0.67, x: 0.5, y: 0.5)
+    ]
+    let edited = EditedTimelineMotion.followOffsets(duration: 3, segments: zooms, settings: rawSettings,
+                                                    cursor: acrossCut, strength: 1, cutTimes: [discontinuity])
+    let navigated = InteractionCursorFollow.offsets(duration: 3, segments: zooms, settings: rawSettings,
+                                                    cursor: acrossCut, strength: 1, discontinuities: [discontinuity])
+    expect([edited, navigated].allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.dx == 0 && $0.dy == 0 } },
+           "short excursions on opposite sides of a cut do not accumulate into a pan")
+
+    // Different speed settings control the motion after intent is confirmed.
     let singleMove = [CursorSample(time: 0, x: 0.5, y: 0.5), CursorSample(time: 1, x: 0.68, y: 0.5)]
+    let speedCue = [ZoomSegment(start: 0, end: 5, targetX: 0.5, targetY: 0.5, scale: 2)]
     func followAtSpeed(_ speed: Double?) -> [CursorFollow.Sample] {
-        var speedSettings = settings
-        speedSettings.cursorAnimation = .none
+        var speedSettings = rawSettings
         speedSettings.zoomFollowSpeed = speed
-        return CursorFollow.offsets(duration: 3, segments: zooms, settings: speedSettings,
+        return CursorFollow.offsets(duration: 5, segments: speedCue, settings: speedSettings,
                                     cursor: singleMove, strength: 1)
     }
     let slowPan = followAtSpeed(0.25), originalPan = followAtSpeed(1), fastPan = followAtSpeed(2)
-    let earlySlow = CursorFollow.offset(at: 1.05, samples: slowPan).dx
-    let earlyOriginal = CursorFollow.offset(at: 1.05, samples: originalPan).dx
-    let earlyFast = CursorFollow.offset(at: 1.05, samples: fastPan).dx
-    expect(earlyOriginal - earlySlow > 0.025 && earlyFast - earlyOriginal > 0.01,
-           "slow and fast response visibly change the same pan at fixed strength")
-    let target = 0.18 - 0.25 * CursorFollow.softZone
-    let originalResponse = target * (1 - exp(-(4.0 / 60) / 0.052))
-    expect(abs(earlyOriginal - originalResponse) < 1e-9 && followAtSpeed(nil) == originalPan,
-           "1× and legacy projects reproduce the original 52 ms response")
-    expect([slowPan, originalPan, fastPan].allSatisfy { abs(CursorFollow.offset(at: 2.8, samples: $0).dx - target) < 0.0001 },
-           "all speeds settle on the same composition")
+    let settledPan = CursorFollow.offset(at: 4, samples: originalPan).dx
+    if let moving = originalPan.first(where: { $0.dx > settledPan * 0.35 }) {
+        let earlySlow = CursorFollow.offset(at: moving.time, samples: slowPan).dx
+        let earlyFast = CursorFollow.offset(at: moving.time, samples: fastPan).dx
+        expect(earlySlow < moving.dx - 0.002 && earlyFast > moving.dx + 0.002,
+               "slow and fast response visibly change the same confirmed pan at fixed strength")
+    } else {
+        failures.append("cursor stability: sustained move failed to engage camera")
+    }
+    expect(followAtSpeed(nil) == originalPan, "legacy projects without a stored speed use 1× response")
+    expect(settledPan > 0.02 && [slowPan, fastPan].allSatisfy {
+        abs(CursorFollow.offset(at: 4, samples: $0).dx - settledPan) < 0.0001
+    }, "all speeds settle on the same composition")
 
     // A fast diagonal crosses most of the *cropped* picture, then doubles
     // back. Check the output hotspot at 120 fps, including between camera
