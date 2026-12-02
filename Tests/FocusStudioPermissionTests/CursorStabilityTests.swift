@@ -252,6 +252,32 @@ func cursorStabilityFailures() -> [String] {
     expect([edited, navigated].allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.dx == 0 && $0.dy == 0 } },
            "short excursions on opposite sides of a cut do not accumulate into a pan")
 
+    // The cut lands between camera ticks. The outgoing shot is already
+    // panned, so interpolating through the reset is visible even in 24p.
+    let pageCut = 1.038
+    let constantZoom = [ZoomSegment(start: 0, end: 3, targetX: 0.5, targetY: 0.5, scale: 2, isInstant: true)]
+    let switchedPage: [CursorSample] = [
+        .init(time: 0, x: 0.5, y: 0.5), .init(time: 0.25, x: 0.95, y: 0.5),
+        .init(time: pageCut, x: 0.5, y: 0.5)
+    ]
+    let continued = InteractionCursorFollow.offsets(duration: 3, segments: constantZoom, settings: rawSettings,
+                                                     cursor: Array(switchedPage.prefix(2)), strength: 1)
+    let switched = InteractionCursorFollow.offsets(duration: 3, segments: constantZoom, settings: rawSettings,
+                                                    cursor: switchedPage, strength: 1,
+                                                    discontinuities: [pageCut, pageCut])
+    expect(zip(switched, switched.dropFirst()).allSatisfy { $0.time < $1.time },
+           "coincident cut markers cannot duplicate camera sample times")
+    let edgeTimes = [pageCut.nextDown, pageCut, pageCut.nextUp]
+    for rate in [24, 25, 30, 50, 60, 120] {
+        let frame = Int((pageCut * Double(rate)).rounded(.up))
+        for time in edgeTimes + [Double(frame - 1) / Double(rate), Double(frame) / Double(rate)] {
+            let expected = time < pageCut ? CursorFollow.offset(at: time, samples: continued).dx : 0
+            let actual = CursorFollow.offset(at: time, samples: switched).dx
+            let pixelError = abs(expected - actual) * 1920 * 2
+            expect(pixelError < 0.1, "trace cut at \(rate) fps, time \(time), deviated by \(pixelError) pixels")
+        }
+    }
+
     // Different speed settings control the motion after intent is confirmed.
     let singleMove = [CursorSample(time: 0, x: 0.5, y: 0.5), CursorSample(time: 1, x: 0.68, y: 0.5)]
     let speedCue = [ZoomSegment(start: 0, end: 5, targetX: 0.5, targetY: 0.5, scale: 2)]

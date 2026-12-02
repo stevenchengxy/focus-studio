@@ -27,14 +27,14 @@ struct AppUpdateSettingsSection: View {
     var body: some View {
         Section("Software updates") {
             HStack {
-                Text(verbatim: statusText)
-                    .foregroundStyle(checkFailed ? .orange : .primary)
+                Text(verbatim: updates.statusText)
+                    .foregroundStyle(updates.checkFailed ? .orange : .primary)
                     .textSelection(.enabled)
                 Spacer()
                 if updates.isChecking {
                     ProgressView().controlSize(.small)
                 } else {
-                    action
+                    AppUpdateAction(updates: updates, isBusy: isBusy, isBusyNow: isBusyNow)
                 }
             }
             if case let .downloading(percent) = updates.phase {
@@ -46,8 +46,8 @@ struct AppUpdateSettingsSection: View {
                     ProgressView().progressViewStyle(.linear)
                 }
             }
-            if let error = updates.operationError {
-                Text(verbatim: error.components(separatedBy: "\n").map { L10n.tr($0) }.joined(separator: "\n"))
+            if let error = updates.localizedOperationError {
+                Text(verbatim: error)
                     .font(.callout).foregroundStyle(.orange).textSelection(.enabled)
             } else if isBusy && updates.phase == .ready {
                 Text("Return to the library and finish active tasks to install the update.")
@@ -74,11 +74,17 @@ struct AppUpdateSettingsSection: View {
                 .accessibilityIdentifier("updates.automatic")
         }
     }
+}
 
-    @ViewBuilder private var action: some View {
+private struct AppUpdateAction: View {
+    @ObservedObject var updates: AppUpdateService
+    let isBusy: Bool
+    let isBusyNow: @MainActor () -> Bool
+
+    @ViewBuilder var body: some View {
         switch updates.phase {
         case .idle:
-            if let release = updates.availableRelease, release.supports(updates.operatingSystem), !checkFailed {
+            if let release = updates.availableRelease, release.supports(updates.operatingSystem), !updates.checkFailed {
                 Button(updates.operationError == nil ? "Download update" : "Retry download") { updates.startDownload() }
                     .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier("updates.download")
@@ -107,30 +113,36 @@ struct AppUpdateSettingsSection: View {
             ProgressView().controlSize(.small)
         }
     }
+}
 
-    private var checkFailed: Bool {
-        if case .failed = updates.status, updates.phase == .idle { return true }
+private extension AppUpdateService {
+    var localizedOperationError: String? {
+        operationError?.components(separatedBy: "\n").map { L10n.tr($0) }.joined(separator: "\n")
+    }
+
+    var checkFailed: Bool {
+        if case .failed = status, phase == .idle { return true }
         return false
     }
 
-    private var statusText: String {
-        switch updates.phase {
+    var statusText: String {
+        switch phase {
         case let .downloading(percent):
             if let percent { return L10n.format("Downloading update · %d%%", percent) }
             return L10n.tr("Downloading update…")
         case .verifying: return L10n.tr("Verifying update…")
-        case .ready: return L10n.format("Focus Studio %@ is ready to install.", updates.availableRelease?.version ?? "")
+        case .ready: return L10n.format("Focus Studio %@ is ready to install.", availableRelease?.version ?? "")
         case .installing: return L10n.tr("Preparing update…")
         case .restarting: return L10n.tr("Restarting Focus Studio…")
         case .idle: break
         }
-        switch updates.status {
+        switch status {
         case .idle: return L10n.tr("Check for a newer version.")
         case .checking: return L10n.tr("Checking for updates…")
         case .upToDate: return L10n.tr("You're up to date.")
         case .noRelease: return L10n.tr("No release is available in this channel yet.")
         case .available, .requiresNewerOS:
-            return L10n.format("Focus Studio %@ is available.", updates.availableRelease?.version ?? "")
+            return L10n.format("Focus Studio %@ is available.", availableRelease?.version ?? "")
         case let .failed(message): return L10n.tr(message)
         }
     }
@@ -139,23 +151,21 @@ struct AppUpdateSettingsSection: View {
 struct AppUpdateNoticeView: View {
     @ObservedObject private var updates = AppUpdateService.shared
     @ObservedObject private var localization = AppLocalization.shared
-    @Environment(\.openSettings) private var openSettings
+    @EnvironmentObject private var model: StudioModel
+    @ObservedObject private var installation = AppInstallationCoordinator.shared
 
     var body: some View {
-        if updates.shouldShowNotice, let release = updates.availableRelease {
+        if updates.shouldShowNotice {
             HStack(spacing: 12) {
                 Image(systemName: "arrow.down.circle")
                     .foregroundStyle(StudioTheme.purple)
-                Text(verbatim: updates.phase == .ready
-                     ? L10n.format("Focus Studio %@ is ready to install.", release.version)
-                     : L10n.format("Focus Studio %@ is available.", release.version))
+                Text(verbatim: updates.localizedOperationError ?? updates.statusText)
                     .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(updates.localizedOperationError == nil ? StudioTheme.text : .orange)
                 Spacer()
-                Button("View update") {
-                    AppSettingsNavigation.shared.selection = .installation
-                    openSettings()
-                }
-                .accessibilityIdentifier("updates.notice.details")
+                AppUpdateAction(updates: updates, isBusy: model.isInstallationBusy || installation.isWorking,
+                                isBusyNow: { model.isInstallationBusy || installation.isWorking })
+                    .disabled(updates.isChecking)
                 Button { updates.dismissNotice() } label: {
                     Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
                 }

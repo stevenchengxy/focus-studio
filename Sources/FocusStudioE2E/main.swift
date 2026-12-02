@@ -1641,6 +1641,38 @@ enum FocusStudioE2E {
         try require(travel > 100 && steps.min()! >= -2, "sustained travel must produce a one-way pan")
         try require(peak < 21 && peakAcceleration < 9, "camera jumps while catching up to a steady sweep")
         try require(settledDrift <= 2, "small adjustments at the destination moved the camera")
+
+        // A navigation event between 60 Hz tracking ticks must reset the
+        // camera on the first presented frame of the new page.
+        var navigation = project
+        navigation.duration = 2
+        let cut = 1.038
+        navigation.interactionTrace = InteractionTrace(sessionID: UUID(), source: .execution, events: [
+            .init(sequence: 0, time: 0, kind: .move, x: 0.5, y: 0.5),
+            .init(sequence: 1, time: 0.1, kind: .move, x: 0.74, y: 0.5),
+            .init(sequence: 2, time: cut, kind: .discontinuity, geometryGeneration: 1),
+            .init(sequence: 3, time: cut, kind: .move, x: 0.5, y: 0.5, geometryGeneration: 1)
+        ])
+        let navigationPreview = makeImageGenerator(for: try await ProjectVideoRenderer.prepare(project: navigation))
+        let navigationURL = outputDirectory.appendingPathComponent("camera-navigation-cut.mp4")
+        _ = try await ProjectVideoRenderer.export(project: navigation, to: navigationURL)
+        let navigationExport = AVAssetImageGenerator(asset: AVURLAsset(url: navigationURL))
+        navigationExport.requestedTimeToleranceBefore = .zero
+        navigationExport.requestedTimeToleranceAfter = .zero
+        let firstFrame = Int64(ceil(cut * Double(spec.frameRate)))
+        for generator in [navigationPreview, navigationExport] {
+            func position(at index: Int64) async throws -> Double {
+                let time = CMTime(value: index, timescale: Int32(spec.frameRate))
+                return try titleCenter(try await generator.image(at: time).image)
+            }
+            let reference = try await position(at: 0)
+            let outgoing = try await position(at: firstFrame - 1)
+            let incoming = try await position(at: firstFrame)
+            try require(abs(reference - outgoing) > 60, "the outgoing camera must have panned before navigation")
+            try require(abs(reference - incoming) <= 2, "the incoming page inherited the previous page's pan")
+            print(String(format: "Navigation cut: outgoing pan %.2f px, first new-page frame error %.2f px",
+                         abs(reference - outgoing), abs(reference - incoming)))
+        }
     }
 
     private static func validateSegmentFollowSpeed(project: RecordingProject, outputDirectory: URL) async throws {

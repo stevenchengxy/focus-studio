@@ -4,7 +4,7 @@ import Foundation
 
 @main
 enum FocusStudioUpdateHelper {
-    @MainActor static func main() {
+    @MainActor static func main() async {
         let args = Array(CommandLine.arguments.dropFirst())
         let target = AppInstaller.canonicalURL
         guard args.count == 6, let directoryID = UUID(uuidString: args[0]),
@@ -26,19 +26,6 @@ enum FocusStudioUpdateHelper {
 
         let files = FileManager.default
         let installer = AppInstaller(destination: target, searchDirectories: [], isRunning: AppUpdateInstaller.isRunning)
-        func launch(_ url: URL) throws {
-            try AppUpdateInstaller.run("/usr/bin/open", ["-a", url.path])
-            // Launch Services accepting an open request alone doesn't mean that
-            // the new app made it through the loader and finished launching.
-            let deadline = ContinuousClock.now.advanced(by: .seconds(30))
-            while ContinuousClock.now < deadline {
-                if NSRunningApplication.runningApplications(withBundleIdentifier: "com.local.focusstudio").contains(where: {
-                    !$0.isTerminated && $0.isFinishedLaunching && $0.bundleURL?.resolvingSymlinksInPath().path == url.path
-                }) { return }
-                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
-            }
-            throw AppInstallationError(key: "The updated app could not finish opening.")
-        }
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(90))
         while kill(pid, 0) == 0 {
@@ -47,16 +34,16 @@ enum FocusStudioUpdateHelper {
                 showError("Focus Studio is still open. Check for updates again when you are ready to restart.")
                 exit(1)
             }
-            Thread.sleep(forTimeInterval: 0.1)
+            try? await Task.sleep(for: .milliseconds(100))
         }
         do {
-            try replacement.replace(installer: installer, launch: launch)
+            try await replacement.replace(installer: installer, launch: AppUpdateInstaller.openInstalledApp)
             try? files.removeItem(at: directory)
         } catch {
             // Never erase the backup when an exchange/rollback was interrupted.
             if let restored = try? installer.inspect(target), restored.fingerprint == replacement.oldFingerprint {
                 try? files.removeItem(at: directory)
-                if !installer.isRunning(target) { try? launch(target) }
+                if !installer.isRunning(target) { try? await AppUpdateInstaller.openInstalledApp(at: target) }
             }
             showError(error.localizedDescription)
             exit(1)

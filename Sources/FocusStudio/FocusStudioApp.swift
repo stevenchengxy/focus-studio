@@ -27,13 +27,15 @@ struct FocusStudioApp: App {
                     }
                         .environmentObject(model)
                         .studioAppearance()
-                        .frame(minWidth: 1_080, minHeight: 700)
+                        .frame(minWidth: installation.launchState == .ready ? 1_080 : 440,
+                               minHeight: installation.launchState == .ready ? 700 : 280)
                 }
             }
         }
         .windowStyle(.hiddenTitleBar)
         .windowToolbarStyle(.unifiedCompact(showsTitle: false))
-        .defaultSize(width: 1_440, height: 900)
+        .defaultSize(width: installation.isCanonical || Bundle.main.bundleURL.pathExtension != "app" ? 1_440 : 440,
+                     height: installation.isCanonical || Bundle.main.bundleURL.pathExtension != "app" ? 900 : 280)
         .commands {
             AppLanguageCommands()
             StudioAppearanceCommands()
@@ -140,7 +142,7 @@ struct StudioRootView: View {
         .safeAreaInset(edge: .top, spacing: 0) {
             if model.destination == .library || model.destination == .director {
                 VStack(spacing: 0) {
-                    InstallationNoticeView(isBusy: model.isInstallationBusy, isBusyNow: { model.isInstallationBusy })
+                    InstallationNoticeView()
                     if model.destination == .library && !model.isInstallationBusy {
                         AppUpdateNoticeView()
                     }

@@ -1,199 +1,110 @@
 import Foundation
 
-/// Pure process doubles: no NSWorkspace, NSRunningApplication, real bundles,
-/// or user processes are opened, quit, copied, or changed by this suite.
-@MainActor
-private final class FakeInstance {
-    let processID: Int32
-    let url: URL?
-    var terminated = false
-    var terminationRequests = 0
-    var onTermination: (() -> Bool)?
-
-    init(_ processID: Int32, _ url: URL?) {
-        self.processID = processID
-        self.url = url
-    }
-
-    var instance: AppInstallationHandoff.Instance {
-        .init(processID: processID, url: url, requestTermination: { [self] in
-            terminationRequests += 1
-            if let onTermination { return onTermination() }
-            terminated = true
-            return true
-        }, hasTerminated: { [self] in terminated })
-    }
-}
-
+/// The inventory is simulated. These tests never quit an instance or change
+/// a user's Applications directory.
 @main
 private enum InstallationHandoffTests {
-    private static let canonical = URL(fileURLWithPath: "/Applications/Focus Studio.app")
-    private static let download = URL(fileURLWithPath: "/Downloads/Focus Studio.app")
-    private static let quitFailure = "An open Focus Studio could not quit. Finish your work and quit it, then try again."
-    private static let newInstanceFailure = "Another Focus Studio opened during installation. Quit it and try again."
-
-    @MainActor
     static func main() async throws {
-        var passed = 0
-        func check(_ name: String, _ body: @MainActor () async throws -> Void) async throws {
-            try await body()
-            passed += 1
+        try checkDestinationPaths()
+        try checkReusePolicy()
+        checkCanonicalProcessOwnership()
+        try await checkWaiting()
+        print("Installation handoff regression tests passed.")
+    }
+
+    private static let canonical = URL(fileURLWithPath: "/Applications/Focus Studio.app")
+    private static let download = URL(fileURLWithPath: "/Volumes/Installer/Focus Studio.app")
+
+    private static func checkDestinationPaths() throws {
+        for path in [canonical.path, "/Applications/Other/../Focus Studio.app", canonical.path + "/"] {
+            precondition(AppInstallationLaunchPolicy.isInstalled(URL(fileURLWithPath: path), at: canonical))
+        }
+        for path in [download.path, "/Users/me/Applications/Focus Studio.app",
+                     "/private/var/folders/fixture/AppTranslocation/id/d/Focus Studio.app", "/build/debug/FocusStudio"] {
+            precondition(!AppInstallationLaunchPolicy.isInstalled(URL(fileURLWithPath: path), at: canonical))
+        }
+        let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        let app = fixture.appendingPathComponent("real.app")
+        let linked = fixture.appendingPathComponent("link.app")
+        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: app)
+        precondition(AppInstallationLaunchPolicy.isInstalled(linked, at: app))
+        print("PASS: canonical paths, directory flags and symlinks")
+    }
+
+    private static func checkReusePolicy() throws {
+        func bundle(_ version: String, _ build: String, _ hash: String, at url: URL) throws -> InstalledApp {
+            InstalledApp(url: url, release: try AppRelease(version: version, build: build), fingerprint: hash)
+        }
+        let source = try bundle("1.14", "10", "same", at: download)
+        let installed = try bundle("1.14", "10", "same", at: canonical)
+        let old = try bundle("1.9", "38", "old", at: canonical)
+        let newer = try bundle("1.14", "11", "new", at: canonical)
+        let conflict = try bundle("1.14", "10", "other", at: canonical)
+        let cases: [(String, InstalledApp?, [InstalledApp], Bool)] = [
+            ("fresh install", nil, [], false),
+            ("matching download reuses installed app", installed, [installed], true),
+            ("matching legacy copy needs no repair", installed, [installed, installed], true),
+            ("stale idle legacy copy does not force setup", installed, [old, installed], true),
+            ("older download opens newest installed app", newer, [newer, old], true),
+            ("installed earlier build needs upgrade", old, [old], false),
+            ("same version with conflicting contents cannot be substituted", conflict, [conflict], false),
+            ("equal build conflicts elsewhere cannot be hidden", installed, [installed, conflict], false),
+            ("canonical must be at least as recent as other copies", installed, [installed, newer], false),
+            ("only a verified canonical app can be reused", nil, [newer], false)
+        ]
+        for (name, destination, inventory, expected) in cases {
+            precondition(AppInstallationLaunchPolicy.canReuse(source: source, installed: destination,
+                                                              copies: inventory) == expected, name)
             print("PASS: \(name)")
         }
+    }
 
-        let launchCases: [(String, URL, Int, Bool)] = [
-            ("downloaded app requires setup", download, 0, true),
-            ("App Translocation requires setup", URL(fileURLWithPath: "/private/var/folders/fixture/AppTranslocation/id/d/Focus Studio.app"), 0, true),
-            ("user Applications copy requires canonical setup", URL(fileURLWithPath: "/Users/fixture/Applications/Focus Studio.app"), 0, true),
-            ("canonical app starts without conflicts", canonical, 0, false),
-            ("canonical directory hint does not matter", URL(fileURLWithPath: canonical.path, isDirectory: true), 0, false),
-            ("canonical duplicate requires setup", canonical, 1, true),
-            ("canonical path is standardized", URL(fileURLWithPath: "/Applications/Other/../Focus Studio.app"), 0, false),
-            ("raw swift binary starts", URL(fileURLWithPath: "/build/debug/FocusStudio"), 0, false),
-            ("raw swift binary bypasses app conflict gate", URL(fileURLWithPath: "/build/debug/FocusStudio"), 2, false)
-        ]
-        for (name, bundle, count, expected) in launchCases {
-            try await check(name) {
-                expect(AppInstallationLaunchPolicy.requiresSetup(bundleURL: bundle, destination: canonical,
-                    otherInstanceCount: count) == expected, name)
-            }
-        }
-
-        try await check("no other instance succeeds") {
-            try await handoff([]).quitOtherCopies()
-        }
-        try await check("current PID is never asked to quit") {
-            let current = FakeInstance(100, download)
-            current.onTermination = { preconditionFailure("The current process must never be terminated") }
-            try await handoff([current]).quitOtherCopies()
-            expect(current.terminationRequests == 0 && !current.terminated)
-        }
-        try await check("all other instances quit normally") {
-            let current = FakeInstance(100, download)
-            let old = FakeInstance(101, canonical)
-            let renamed = FakeInstance(102, URL(fileURLWithPath: "/Applications/Focus Studio Old.app"))
-            try await handoff([current, old, renamed]).quitOtherCopies()
-            expect(old.terminated && renamed.terminated)
-            expect(old.terminationRequests == 1 && renamed.terminationRequests == 1)
-            expect(current.terminationRequests == 0)
-        }
-        try await check("asynchronous normal quit is awaited") {
-            let old = FakeInstance(101, canonical)
-            old.onTermination = {
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(5))
-                    old.terminated = true
-                }
-                return true
-            }
-            try await handoff([old]).quitOtherCopies()
-            expect(old.terminated && old.terminationRequests == 1)
-        }
-        try await check("refusal blocks installation") {
-            let old = FakeInstance(101, canonical)
-            old.onTermination = { false }
-            try await expectFailure(quitFailure) { try await handoff([old]).quitOtherCopies() }
-            expect(!old.terminated && old.terminationRequests == 1)
-        }
-        try await check("accepted quit that never completes times out") {
-            let old = FakeInstance(101, canonical)
-            old.onTermination = { true }
-            let pending = AppInstallationHandoff(currentProcessID: 100, runningInstances: { [old.instance] },
-                timeout: .milliseconds(15), pollInterval: .milliseconds(1))
-            try await expectFailure(quitFailure) { try await pending.quitOtherCopies() }
-            expect(!old.terminated && old.terminationRequests == 1)
-        }
-        try await check("already terminated instance is ignored") {
-            let old = FakeInstance(101, canonical)
-            old.terminated = true
-            try await handoff([old]).quitOtherCopies()
-            expect(old.terminationRequests == 0)
-        }
-        try await check("termination race may report false after exiting") {
-            let old = FakeInstance(101, canonical)
-            old.onTermination = { old.terminated = true; return false }
-            try await handoff([old]).quitOtherCopies()
-            expect(old.terminated && old.terminationRequests == 1)
-        }
-        try await check("keeping canonical leaves it running and quits other copies") {
-            let current = FakeInstance(100, download)
-            let kept = FakeInstance(101, URL(fileURLWithPath: "/Applications/Other/../Focus Studio.app"))
-            let old = FakeInstance(102, URL(fileURLWithPath: "/Users/fixture/Applications/Focus Studio.app"))
-            try await handoff([current, kept, old]).quitOtherCopies(keeping: canonical)
-            expect(!kept.terminated && kept.terminationRequests == 0)
-            expect(old.terminated && old.terminationRequests == 1)
-            expect(current.terminationRequests == 0)
-        }
-        try await check("unknown bundle URL does not evade termination") {
-            let unknown = FakeInstance(101, nil)
-            try await handoff([unknown]).quitOtherCopies(keeping: canonical)
-            expect(unknown.terminated && unknown.terminationRequests == 1)
-        }
-        try await check("new instance during quit blocks installation") {
-            let old = FakeInstance(101, canonical)
-            let newcomer = FakeInstance(102, download)
-            var running = [old]
-            old.onTermination = {
-                old.terminated = true
-                running.append(newcomer)
-                return true
-            }
-            let pending = AppInstallationHandoff(currentProcessID: 100, runningInstances: { running.map(\.instance) })
-            try await expectFailure(newInstanceFailure) { try await pending.quitOtherCopies() }
-            expect(old.terminated)
-            expect(!newcomer.terminated && newcomer.terminationRequests == 0,
-                "A newly launched process must block, not be quit without another inventory")
-        }
-        try await check("new instance while awaiting old exit also blocks") {
-            let old = FakeInstance(101, canonical)
-            let newcomer = FakeInstance(102, download)
-            var running = [old]
-            old.onTermination = {
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(5))
-                    running.append(newcomer)
-                    old.terminated = true
-                }
-                return true
-            }
-            let pending = AppInstallationHandoff(currentProcessID: 100, runningInstances: { running.map(\.instance) },
-                timeout: .seconds(1), pollInterval: .milliseconds(1))
-            try await expectFailure(newInstanceFailure) { try await pending.quitOtherCopies() }
-            expect(old.terminated && newcomer.terminationRequests == 0)
-        }
-        try await check("cancellation interrupts waiting without further termination requests") {
-            let old = FakeInstance(101, canonical)
-            old.onTermination = { true }
-            let pending = handoff([old])
-            let task = Task { try await pending.quitOtherCopies() }
-            while old.terminationRequests == 0 { await Task.yield() }
-            task.cancel()
-            do {
-                try await task.value
-                preconditionFailure("Cancelled handoff unexpectedly succeeded")
-            } catch is CancellationError {}
-            expect(old.terminationRequests == 1 && !old.terminated)
-        }
-        print("Installation handoff regression tests passed: \(passed)")
+    private static func checkCanonicalProcessOwnership() {
+        let start = Date()
+        let later = start.addingTimeInterval(1)
+        precondition(AppInstallationLaunchPolicy.installedOwner([]) == nil)
+        precondition(AppInstallationLaunchPolicy.installedOwner([(20, start)]) == 20)
+        precondition(AppInstallationLaunchPolicy.installedOwner([(20, start), (10, later)]) == 20)
+        precondition(AppInstallationLaunchPolicy.installedOwner([(10, later), (20, start)]) == 20)
+        precondition(AppInstallationLaunchPolicy.installedOwner([(20, start), (10, start)]) == 10)
+        precondition(AppInstallationLaunchPolicy.installedOwner([(20, nil), (10, nil)]) == 10)
+        print("PASS: even forced launches select one installed workspace regardless of inventory order")
     }
 
     @MainActor
-    private static func handoff(_ instances: [FakeInstance]) -> AppInstallationHandoff {
-        .init(currentProcessID: 100, runningInstances: { instances.map(\.instance) },
-            timeout: .seconds(1), pollInterval: .milliseconds(1))
-    }
-
-    private static func expect(_ condition: Bool, _ message: String = "Unexpected installation handoff state") {
-        precondition(condition, message)
-    }
-
-    @MainActor
-    private static func expectFailure(_ key: String, _ body: @MainActor () async throws -> Void) async throws {
+    private static func checkWaiting() async throws {
+        var live: [Int32] = [100]
+        var reads = 0
+        let handoff = AppInstallationHandoff(currentProcessID: 100, runningProcessIDs: {
+            reads += 1
+            return live
+        }, pollInterval: .milliseconds(1))
+        precondition(!handoff.hasPeers)
+        try await handoff.waitForOtherCopiesToClose()
+        live = [100, 101]
+        precondition(handoff.hasPeers)
+        let wait = Task { try await handoff.waitForOtherCopiesToClose() }
+        while reads < 4 { await Task.yield() }
+        live = [100, 102]
+        let before = reads
+        while reads == before { await Task.yield() }
+        precondition(handoff.hasPeers, "Another running recorder must also finish before installation.")
+        live = [100]
+        try await wait.value
+        print("PASS: setup waits for all open peers to finish naturally, including newcomers")
+        live = [100, 103]
+        let cancel = Task { try await handoff.waitForOtherCopiesToClose() }
+        let firstRead = reads
+        while reads == firstRead { await Task.yield() }
+        cancel.cancel()
         do {
-            try await body()
-            preconditionFailure("Operation unexpectedly succeeded: \(key)")
-        } catch let error as AppInstallationError {
-            expect(error.key == key, "Expected \(key), got \(error.key)")
-        }
+            try await cancel.value
+            preconditionFailure("Cancelled install unexpectedly resumed")
+        } catch is CancellationError {}
+        precondition(live == [100, 103])
+        print("PASS: cancelling setup leaves other running work alone")
     }
 }

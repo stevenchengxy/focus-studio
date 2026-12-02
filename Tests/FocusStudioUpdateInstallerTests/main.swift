@@ -3,7 +3,7 @@ import Foundation
 
 @main
 enum UpdateInstallerTests {
-    static func main() throws {
+    @MainActor static func main() async throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appendingPathComponent("FocusStudioUpdateTests-\(UUID())", isDirectory: true)
         try files.createDirectory(at: root, withIntermediateDirectories: false)
@@ -23,8 +23,8 @@ enum UpdateInstallerTests {
             return bundle
         }
         enum Failure: Error { case expected }
-        func rejects(_ block: () throws -> Void) {
-            do { try block(); fatalError("Expected rejection") } catch { }
+        func rejects(_ block: () async throws -> Void) async {
+            do { try await block(); fatalError("Expected rejection") } catch { }
         }
         let target = try fixture(in: root.appendingPathComponent("Applications"), build: "1")
         let payload = root.appendingPathComponent("payload")
@@ -34,19 +34,19 @@ enum UpdateInstallerTests {
         let installer = AppInstaller(destination: target, searchDirectories: [], isRunning: { _ in false })
         let old = try installer.inspect(target)
         let release = try AppRelease(version: "1.0", build: "2")
-        rejects {
+        await rejects {
             _ = try AppUpdateInstaller.stage(verifiedDMG: dmg, expectedRelease: AppRelease(version: "1.0", build: "3"), installer: installer)
         }
         let replacement = try AppUpdateInstaller.stage(verifiedDMG: dmg, expectedRelease: release, installer: installer)
         let directory = replacement.directory(for: target)
         let before = try installer.inspect(target)
         precondition(before.fingerprint == old.fingerprint)
-        rejects {
+        await rejects {
             let busy = AppInstaller(destination: target, searchDirectories: [], isRunning: { _ in true })
-            try replacement.replace(installer: busy) { _ in fatalError("Launched while running") }
+            try await replacement.replace(installer: busy) { _ in fatalError("Launched while running") }
         }
-        rejects {
-            try replacement.replace(installer: installer) { target in
+        await rejects {
+            try await replacement.replace(installer: installer) { target in
                 let candidate = try installer.inspect(target)
                 precondition(candidate.release == release)
                 throw Failure.expected
@@ -54,11 +54,11 @@ enum UpdateInstallerTests {
         }
         let restored = try installer.inspect(target)
         precondition(restored.fingerprint == old.fingerprint)
-        try replacement.replace(installer: installer) { reopened in precondition(reopened.resolvingSymlinksInPath().path == target.resolvingSymlinksInPath().path) }
+        try await replacement.replace(installer: installer) { reopened in precondition(reopened.resolvingSymlinksInPath().path == target.resolvingSymlinksInPath().path) }
         let updated = try installer.inspect(target)
         let backup = try installer.inspect(directory.appendingPathComponent("Focus Studio.app"))
         precondition(updated.release == release && backup.fingerprint == old.fingerprint)
-        rejects { _ = try AppUpdateInstaller.stage(verifiedDMG: dmg, expectedRelease: release, installer: installer) }
+        await rejects { _ = try AppUpdateInstaller.stage(verifiedDMG: dmg, expectedRelease: release, installer: installer) }
         print("Verified read-only DMG staging, exact version, live-app guard, launch rollback and atomic update.")
     }
 }
