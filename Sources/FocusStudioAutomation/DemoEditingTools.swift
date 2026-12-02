@@ -220,6 +220,7 @@ public struct UpdateZoomTool: AIAssistantTool {
                     throw AIToolError.invalidArgument("Zoom times must be within the project, at least 0.2 seconds apart; target 0–1, scale 1.1–3 and easing 0–5 seconds.")
                 }
                 segment.kind = .manual
+                segment.automaticSource?.retainedZoomEntrance = nil
             }
             current.zoomSegments[index] = segment
             let number = AIToolSupport.orderedZooms(current).first { $0.segment.id == id }?.index ?? 1

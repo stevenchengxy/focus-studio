@@ -952,13 +952,10 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
     private let followOffsets: [CursorFollow.Sample]
     private let sortedClicks: [ClickEvent]
     private let clickTimes: [Double]
-    private let effectiveZoomSegments: [ZoomSegment]
+    private let recordingCamera: ZoomCameraPath
     /// Imported assets may use authored camera moves, but never inherit
     /// recording clicks, crop coordinates or cursor-follow drift.
-    private let importedZoomSegments: [ZoomSegment]
-    private let zoomStartTimes: [Double]
-    private let zoomPrefixMaximumEnds: [Double]
-    private let timelineSettings: ProjectSettings
+    private let importedCamera: ZoomCameraPath
     private let primaryColor: CIColor
     private let secondaryColor: CIColor
     private let backgroundPreset: BackgroundPreset?
@@ -1051,32 +1048,23 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
                 return cropped
             }
             .sorted { $0.start < $1.start }
-        self.effectiveZoomSegments = zoomSegments
-        self.importedZoomSegments = project.zoomSegments.filter {
-            $0.kind == .manual && $0.isEnabled && $0.start.isFinite && $0.end.isFinite
-                && $0.targetX.isFinite && $0.targetY.isFinite && $0.scale.isFinite
-                && $0.end >= $0.start
-        }.sorted { $0.start < $1.start }
-        self.zoomStartTimes = zoomSegments.map(\.start)
-        var maximumEnd = -Double.infinity
-        self.zoomPrefixMaximumEnds = zoomSegments.map { segment in
-            maximumEnd = max(maximumEnd, segment.end)
-            return maximumEnd
-        }
-        // Durations are literal seconds in both editor and rendered output.
-        // Animation style changes the curve, never secretly rescales its timing.
-        self.timelineSettings = project.settings
+        let cutTimes = project.editCutTimes ?? []
+        let cameraCuts = project.interactionTrace?.source == .execution ? cutTimes + interactions.discontinuityTimes : cutTimes
+        let camera = ZoomCameraPath(segments: zoomSegments, settings: project.settings, discontinuities: cameraCuts)
+        self.recordingCamera = camera
+        self.importedCamera = ZoomCameraPath(segments: project.zoomSegments.filter { $0.kind == .manual },
+                                             settings: project.settings, discontinuities: cutTimes)
         if project.interactionTrace?.source == .execution {
             // Embedded cursor pixels follow the observed input, even if the user selected
             // an easing style for the separately drawn overlay.
             var followSettings = project.settings
             followSettings.cursorAnimation = visibleCursorAnimation
-            self.followOffsets = InteractionCursorFollow.offsets(
-                duration: project.duration, segments: zoomSegments, settings: followSettings,
+            self.followOffsets = CursorFollow.offsets(
+                from: 0, through: project.duration, segments: zoomSegments, settings: followSettings,
                 cursor: self.renderCursorSamples,
                 strength: project.settings.resolvedZoomFollowsCursor, sourceCrop: sourceCropInsets,
-                discontinuities: interactions.discontinuityTimes,
-                cursorIsAvailable: { interactions.cursorIsAvailable(at: $0) }
+                discontinuities: cameraCuts,
+                cursorIsAvailable: { interactions.cursorIsAvailable(at: $0) }, preparedCamera: camera
             )
         } else if !project.settings.resolvedShowCursor {
             self.followOffsets = []
@@ -1084,13 +1072,13 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
             self.followOffsets = EditedTimelineMotion.followOffsets(
                 duration: project.duration, segments: zoomSegments, settings: project.settings,
                 cursor: self.renderCursorSamples, strength: project.settings.resolvedZoomFollowsCursor,
-                cutTimes: project.editCutTimes ?? [], sourceCrop: sourceCropInsets
+                cutTimes: cutTimes, sourceCrop: sourceCropInsets, camera: camera
             )
         } else {
             self.followOffsets = CursorFollow.offsets(
-                duration: project.duration, segments: zoomSegments, settings: project.settings,
+                from: 0, through: project.duration, segments: zoomSegments, settings: project.settings,
                 cursor: self.renderCursorSamples, strength: project.settings.resolvedZoomFollowsCursor,
-                sourceCrop: sourceCropInsets
+                sourceCrop: sourceCropInsets, preparedCamera: camera
             )
         }
         self.primaryColor = CIColor(hex: project.settings.backgroundColor)
@@ -1280,8 +1268,7 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
         )
         let normalized = sourceImage
             .transformed(by: CGAffineTransform(translationX: -source.minX, y: -source.minY))
-        let zoom = TimelineMath.zoomState(at: seconds, segments: importedZoomSegments,
-                                          settings: timelineSettings)
+        let zoom = importedCamera.evaluate(at: seconds).state
         let camera = ZoomFrameTransform(
             state: zoom,
             width: Double(source.width), height: Double(source.height)
@@ -1612,24 +1599,7 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
     }
 
     private func zoomState(at seconds: Double) -> ZoomState {
-        var index = insertionIndex(
-            atOrBefore: seconds,
-            times: zoomStartTimes
-        )
-        var activeSegments: [ZoomSegment] = []
-        while index >= 0 {
-            if zoomPrefixMaximumEnds[index] < seconds { break }
-            let segment = effectiveZoomSegments[index]
-            if segment.isEnabled, seconds <= segment.end {
-                activeSegments.append(segment)
-            }
-            index -= 1
-        }
-        var zoom = TimelineMath.zoomState(
-            at: seconds,
-            segments: activeSegments,
-            settings: timelineSettings
-        )
+        var zoom = recordingCamera.evaluate(at: seconds).state
         guard !followOffsets.isEmpty, zoom.scale > 1 else { return zoom }
         // Interpolated follow samples must still fit the current frame during a zoom.
         let offset = CursorFollow.offset(at: seconds, samples: followOffsets)

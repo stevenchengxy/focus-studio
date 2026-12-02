@@ -211,6 +211,7 @@ struct EditorInspectorView: View {
                         authored.kind = .manual
                         authored.automaticSource = takeover.automaticSource
                     }
+                    authored.automaticSource?.retainedZoomEntrance = nil
                     project.zoomSegments[liveIndex] = authored
                 }
             )

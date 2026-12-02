@@ -160,6 +160,7 @@ public enum ZoomTiming {
             result.automaticSource?.originalEnd = segment.end
         }
         result.kind = .manual
+        result.automaticSource?.retainedZoomEntrance = nil
         return result
     }
 

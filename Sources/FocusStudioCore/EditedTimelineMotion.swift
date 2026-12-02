@@ -31,6 +31,13 @@ public enum EditedTimelineMotion {
     }
 
     public static func followOffsets(duration: Double, segments: [ZoomSegment], settings: ProjectSettings, cursor: [CursorSample], strength: Double, cutTimes: [Double], sourceCrop: SourceCropInsets = SourceCropInsets()) -> [CursorFollow.Sample] {
+        let camera = ZoomCameraPath(segments: segments, settings: settings, discontinuities: cutTimes)
+        return followOffsets(duration: duration, segments: segments, settings: settings, cursor: cursor, strength: strength,
+                             cutTimes: cutTimes, sourceCrop: sourceCrop, camera: camera)
+    }
+
+    static func followOffsets(duration: Double, segments: [ZoomSegment], settings: ProjectSettings, cursor: [CursorSample],
+                              strength: Double, cutTimes: [Double], sourceCrop: SourceCropInsets, camera: ZoomCameraPath) -> [CursorFollow.Sample] {
         var result: [CursorFollow.Sample] = []
         for shot in shots(duration: duration, cutTimes: cutTimes) {
             // Two cues may already overlap when this shot begins. Slicing
@@ -41,7 +48,7 @@ public enum EditedTimelineMotion {
             let shotZooms = segments.filter { $0.start <= lastTime && $0.end >= shot.start }
             let offsets = CursorFollow.offsets(from: shot.start, through: lastTime,
                                               segments: shotZooms, settings: settings, cursor: shotCursor,
-                                              strength: strength, sourceCrop: sourceCrop)
+                                              strength: strength, sourceCrop: sourceCrop, preparedCamera: camera)
             if offsets.isEmpty {
                 result.append(.init(time: shot.start, dx: 0, dy: 0))
                 if lastTime > shot.start {
