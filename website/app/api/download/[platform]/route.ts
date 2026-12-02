@@ -8,9 +8,18 @@ export async function GET(request: Request, context: { params: Promise<{ platfor
   url.searchParams.set('platform', platform);
   const options = releaseOptions(url);
   if (!options) return new Response('Unknown platform or channel', { status: 400 });
+  const nativeMacUpdate = platform === 'mac' && request.method === 'GET' && options.channel && options.version
+    && !request.headers.has('range') && request.headers.get('accept')?.trim().toLowerCase() === 'application/octet-stream';
   try {
-    const latest = selectRelease(await releaseCatalog(), options.platform, options.channel, options.version, options.releaseTag, options.filename);
+    const select = (catalog: unknown) => selectRelease(catalog, options.platform, options.channel, options.version, options.releaseTag, options.filename);
+    let latest = select(await releaseCatalog());
+    if (!latest && nativeMacUpdate) latest = select(await releaseCatalog(fetch, { refresh: true }));
     if (latest) {
+      if (nativeMacUpdate) {
+        // The shipped updater follows this exact GitHub asset and verifies the
+        // full DMG against its signed manifest before staging an installation.
+        return new Response(null, { status: 307, headers: { Location: latest.assetURL, 'Cache-Control': 'no-store', Vary: 'Accept, Range' } });
+      }
       if (!options.releaseTag || !options.filename) {
         const pinned = new URL(latest.pinnedURL);
         pinned.protocol = url.protocol;
@@ -27,9 +36,9 @@ export async function GET(request: Request, context: { params: Promise<{ platfor
       }
       return installerResponse(request, platform, latest.assetURL);
     }
-    if (options.channel === 'stable' || options.version || options.releaseTag) return new Response('No matching installer published', { status: 404 });
+    if (options.channel === 'stable' || options.version || options.releaseTag) return new Response('No matching installer published', { status: 404, headers: { 'Cache-Control': 'no-store' } });
   } catch {
-    if (options.channel === 'stable' || options.version || options.releaseTag) return new Response('Installer catalog temporarily unavailable', { status: 503 });
+    if (options.channel === 'stable' || options.version || options.releaseTag) return new Response('Installer catalog temporarily unavailable', { status: 503, headers: { 'Cache-Control': 'no-store' } });
   }
   // Preview-only fallback keeps a verified installer reachable during API outages.
   if (request.headers.has('range')) return new Response('Restart the download after the release catalog becomes available.', {

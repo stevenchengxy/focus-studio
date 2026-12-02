@@ -27,21 +27,18 @@ export function selectRelease(data: unknown, platform: ReleasePlatform, channel?
     if (release.draft !== false || typeof release.prerelease !== 'boolean' ||
         (channel === 'stable' && release.prerelease) || !Array.isArray(release.assets) ||
         (typeof release.html_url !== 'string' || !release.html_url.startsWith(REPO + '/releases/tag/')) || !Number.isFinite(Date.parse(release.published_at))) continue;
+    const tag = release.html_url.slice((REPO + '/releases/tag/').length);
+    if (!/^v\d+\.\d+\.\d+(?:-preview\.\d+)?$/.test(tag) || (releaseTag && tag !== releaseTag)) continue;
     for (const asset of release.assets) {
       if (!asset || typeof asset.name !== 'string') continue;
       const match = pattern.exec(asset.name);
       if (!match || asset.state !== 'uploaded' || !(asset.size > 0) || (version && match[1] !== version)) continue;
-      let url: URL;
-      try { url = new URL(asset.browser_download_url); } catch { continue; }
-      if (url.origin !== 'https://github.com' || url.username || url.password || url.search || url.hash ||
-          !url.pathname.startsWith('/stevenchengxy/focus-studio/releases/download/') ||
-          url.pathname.split('/').at(-1) !== asset.name) continue;
-      const tag = url.pathname.split('/').at(-2)!;
-      if ((releaseTag && tag !== releaseTag) || (filename && asset.name !== filename)) continue;
+      const assetURL = `${REPO}/releases/download/${tag}/${asset.name}`;
+      if (asset.browser_download_url !== assetURL || (filename && asset.name !== filename)) continue;
       const publishedChannel = release.prerelease ? 'preview' : 'stable';
       const downloadChannel = channel ?? publishedChannel;
       const identity = new URLSearchParams({ channel: downloadChannel, version: match[1], release: tag, asset: asset.name });
-      candidates.push({ assetURL: url.href, pinnedURL: `${ORIGIN}/api/download/${platform}?${identity}`, info: {
+      candidates.push({ assetURL, pinnedURL: `${ORIGIN}/api/download/${platform}?${identity}`, info: {
         platform, version: match[1], channel: publishedChannel,
         title: String(release.name || 'Focus Studio').slice(0, 200), published_at: release.published_at,
         download_url: `${ORIGIN}/api/download/${platform}?channel=${downloadChannel}&version=${match[1]}`,
@@ -59,8 +56,8 @@ export function selectRelease(data: unknown, platform: ReleasePlatform, channel?
 }
 
 let cached: { expires: number; data: unknown } | undefined;
-export async function releaseCatalog(fetcher: typeof fetch = fetch): Promise<unknown> {
-  if (cached && cached.expires > Date.now()) return cached.data;
+export async function releaseCatalog(fetcher: typeof fetch = fetch, { refresh = false } = {}): Promise<unknown> {
+  if (!refresh && cached && cached.expires > Date.now()) return cached.data;
   // This public feed is maintained after verified publication. Unlike the REST
   // API, its CDN does not share GitHub's anonymous API quota with other Workers.
   // Only parsed JSON crosses request contexts; never share in-flight fetch IO.
@@ -73,7 +70,11 @@ export async function releaseCatalog(fetcher: typeof fetch = fetch): Promise<unk
     cf: { cacheTtl: 300, cacheEverything: true, cacheTtlByStatus: { '200-299': 300, '400-599': 0 } },
   } as RequestInit);
   try {
-    let response = await request(CATALOG);
+    // A client may have fetched its feed from a newer edge. Recheck the same
+    // published catalog, bypassing its five-minute URL cache. One shared key
+    // per short interval lets the CDN coalesce misses for unknown versions.
+    const catalogURL = refresh ? `${CATALOG}?refresh=${Math.floor(Date.now() / 15000)}` : CATALOG;
+    let response = await request(catalogURL);
     // Compatibility for the first deployment before the release-feed branch
     // exists. Network/format failures do not silently select a stale catalog.
     if (response.status === 404) {

@@ -51,6 +51,58 @@ test('generic download redirects to exact identity and rejects unsafe resumes',a
   assert.equal(complete.status,200);assert.equal(installerFetches,1);
 });
 
+test('1.14.12 Mac updater follows the catalogued DMG directly, for stable and preview', async t => {
+  const { GET } = await freshRoute();
+  const params = { params: Promise.resolve({ platform: 'mac' }) };
+  const preview = fixture[0];
+  const stable = { ...preview, prerelease: false,
+    html_url: preview.html_url.replace('-preview.1', ''),
+    assets: preview.assets.map(asset => ({ ...asset, browser_download_url: asset.browser_download_url.replace('-preview.1/', '/') })) };
+  t.mock.method(globalThis, 'fetch', async url => {
+    assert.equal(new URL(url).hostname, 'raw.githubusercontent.com', 'the route must not stream native downloads');
+    return Response.json([preview, stable]);
+  });
+  for (const channel of ['preview', 'stable']) {
+    const url = `https://studio.test/api/download/mac?channel=${channel}&version=1.14.2`;
+    const native = await GET(new Request(url, { headers: { Accept: 'application/octet-stream' } }), params);
+    assert.equal(native.status, 307);
+    assert.equal(native.headers.get('Location'), stable.assets[1].browser_download_url);
+    assert.equal(native.headers.get('Cache-Control'), 'no-store');
+    assert.equal(native.headers.get('Vary'), 'Accept, Range');
+    for (const init of [{ headers: { Accept: 'text/html,*/*' } }, { method: 'HEAD', headers: { Accept: 'application/octet-stream' } },
+      { headers: { Accept: 'application/octet-stream', Range: 'bytes=0-7' } }]) {
+      const response = await GET(new Request(url, init), params);
+      assert.equal(new URL(response.headers.get('Location')).origin, 'https://studio.test');
+    }
+  }
+});
+
+test('native exact-version misses refresh the published feed once and never redirect to another asset', async t => {
+  const { GET } = await freshRoute();
+  const params = { params: Promise.resolve({ platform: 'mac' }) };
+  const seen = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    const parsed = new URL(url);
+    assert.equal(parsed.origin + parsed.pathname, 'https://raw.githubusercontent.com/stevenchengxy/focus-studio/release-feed/releases.json');
+    seen.push(parsed);
+    return Response.json(parsed.searchParams.has('refresh') ? fixture : []);
+  });
+  const get = (version, channel) => GET(new Request(`https://studio.test/api/download/mac?channel=${channel}&version=${version}`,
+    { headers: { Accept: 'application/octet-stream' } }), params);
+  const updated = await get('1.14.2', 'preview');
+  assert.equal(seen.length, 2);
+  assert.equal(updated.status, 307);
+  assert.equal(updated.headers.get('Location'), fixture[0].assets[1].browser_download_url);
+  for (const [version, channel] of [['1.14.99', 'preview'], ['1.14.2', 'stable']]) {
+    const before = seen.length;
+    const missing = await get(version, channel);
+    assert.equal(seen.length, before + 1, 'one fresh lookup following the cached miss');
+    assert.equal(missing.status, 404);
+    assert.equal(missing.headers.get('Location'), null);
+    assert.equal(missing.headers.get('Cache-Control'), 'no-store');
+  }
+});
+
 test('versioned update URLs permit fresh byte probes on every platform while unsafe unpinned ranges stay blocked',async t=>{
   const {GET}=await freshRoute();const upstream=[];
   t.mock.method(globalThis,'fetch',async(url,options)=>{
