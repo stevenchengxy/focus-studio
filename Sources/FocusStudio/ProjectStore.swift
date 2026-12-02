@@ -186,15 +186,18 @@ actor ProjectStore {
             persistedProject.sourceVideoPath = URL(fileURLWithPath: persistedProject.sourceVideoPath).lastPathComponent
         }
         if var audio = persistedProject.settings.productDemoAudio {
+            audio.voiceovers = audio.voiceovers?.map { clip in
+                var copy = clip; copy.filePath = relativeAssetPath(clip.filePath, in: directory) ?? clip.filePath
+                return copy
+            }
             audio.backgroundMusicPath = relativeAssetPath(audio.backgroundMusicPath, in: directory)
             audio.clickSoundPath = relativeAssetPath(audio.clickSoundPath, in: directory)
             audio.zoomTransitionSoundPath = relativeAssetPath(audio.zoomTransitionSoundPath, in: directory)
             persistedProject.settings.productDemoAudio = audio
         }
-        persistedProject.settings.backgroundImagePath = relativeAssetPath(
-            persistedProject.settings.backgroundImagePath,
-            in: directory
-        )
+        let background = persistedProject.settings.backgroundImagePath
+        persistedProject.settings.backgroundImagePath = BackgroundCatalog.bundled?.reference(forFilePath: background)
+            ?? relativeAssetPath(background, in: directory)
         if var assets = persistedProject.mediaAssets {
             for index in assets.indices {
                 assets[index].filePath = relativeAssetPath(assets[index].filePath, in: directory)
@@ -229,6 +232,20 @@ actor ProjectStore {
         return try projectDirectory(for: project.id).appendingPathComponent(project.sourceVideoPath)
     }
 
+    func importVoiceover(from sourceURL: URL, for project: RecordingProject) async throws -> VoiceoverClip {
+        let asset = AVURLAsset(url: sourceURL)
+        guard let track = try await asset.loadTracks(withMediaType: .audio).first else { throw StoreError.invalidAudio }
+        let duration = try await track.load(.timeRange).duration.seconds
+        guard duration.isFinite, duration >= 0.02 else { throw StoreError.invalidAudio }
+        let id = UUID()
+        // AVFoundation loading above yields. The project may have been deleted
+        // meanwhile; never recreate its directory for an orphaned import.
+        let path = try copyAudioAsset(from: sourceURL, into: validatedProjectDirectory(for: project.id),
+                                     stem: "voiceover-" + id.uuidString.lowercased()).path
+        return VoiceoverClip(id: id, title: sourceURL.deletingPathExtension().lastPathComponent,
+                             filePath: path, sourceDuration: duration)
+    }
+
     func importBackgroundMusic(from sourceURL: URL, for project: RecordingProject) async throws -> String {
         let asset = AVURLAsset(url: sourceURL)
         guard try await asset.loadTracks(withMediaType: .audio).first != nil else {
@@ -240,6 +257,20 @@ actor ProjectStore {
             into: directory,
             stem: "background-music-\(UUID().uuidString.lowercased())"
         ).path
+    }
+
+    /// Only undo newly imported, unreferenced narration. Never follows a stored path outside this project.
+    func discardImportedVoiceovers(_ clips: [VoiceoverClip], for project: RecordingProject) {
+        guard let directory = try? validatedProjectDirectory(for: project.id) else { return }
+        let referenced = Set((project.settings.resolvedProductDemoAudio.voiceovers ?? []).map(\.id))
+        for clip in clips where !referenced.contains(clip.id) {
+            let url = URL(fileURLWithPath: clip.filePath).standardizedFileURL
+            guard url.deletingLastPathComponent().path == directory.standardizedFileURL.path,
+                  url.resolvingSymlinksInPath().deletingLastPathComponent().path == directory.resolvingSymlinksInPath().path,
+                  url.deletingPathExtension().lastPathComponent == "voiceover-" + clip.id.uuidString.lowercased(),
+                  (try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])).map({ $0.isRegularFile == true && $0.isSymbolicLink != true }) == true else { continue }
+            try? fileManager.removeItem(at: url)
+        }
     }
 
     func importBackgroundImage(from sourceURL: URL, for project: RecordingProject) throws -> String {
@@ -355,12 +386,18 @@ actor ProjectStore {
         var project = stored
         project.sourceVideoPath = resolvedAssetPath(project.sourceVideoPath, in: directory) ?? project.sourceVideoPath
         if var audio = project.settings.productDemoAudio {
+            audio.voiceovers = audio.voiceovers?.map { clip in
+                var copy = clip; copy.filePath = resolvedAssetPath(clip.filePath, in: directory) ?? clip.filePath
+                return copy
+            }
             audio.backgroundMusicPath = resolvedAssetPath(audio.backgroundMusicPath, in: directory)
             audio.clickSoundPath = resolvedAssetPath(audio.clickSoundPath, in: directory)
             audio.zoomTransitionSoundPath = resolvedAssetPath(audio.zoomTransitionSoundPath, in: directory)
             project.settings.productDemoAudio = audio
         }
-        project.settings.backgroundImagePath = resolvedAssetPath(project.settings.backgroundImagePath, in: directory)
+        let background = project.settings.backgroundImagePath
+        project.settings.backgroundImagePath = BackgroundCatalog.bundled?.resolveStoredImage(background)?.path
+            ?? resolvedAssetPath(background, in: directory)
         if var assets = project.mediaAssets {
             for index in assets.indices {
                 assets[index].filePath = resolvedAssetPath(assets[index].filePath, in: directory)

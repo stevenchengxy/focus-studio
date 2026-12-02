@@ -18,12 +18,65 @@ enum FocusStudioE2E {
                 at: outputDirectory,
                 withIntermediateDirectories: true
             )
+            if CommandLine.arguments.contains("--record-window-id") {
+                guard let value = argumentValue(after: "--record-window-id", in: CommandLine.arguments),
+                      let windowID = UInt32(value), windowID > 0 else {
+                    throw E2EError.assertionFailed("--record-window-id requires a positive Window Server ID")
+                }
+                let durationText = argumentValue(after: "--record-duration", in: CommandLine.arguments) ?? "90"
+                guard let duration = Double(durationText), duration.isFinite, (1...600).contains(duration) else {
+                    throw E2EError.assertionFailed("--record-duration must be 1–600 seconds")
+                }
+                try await TutorialWindowRecorder.record(windowID: windowID, duration: duration,
+                    outputDirectory: outputDirectory, renderCursor: CommandLine.arguments.contains("--render-recorded-cursor"))
+                return
+            }
+            if let path = argumentValue(after: "--preview-benchmark", in: CommandLine.arguments) {
+                let scale = Double(argumentValue(after: "--preview-scale", in: CommandLine.arguments) ?? "1") ?? 1
+                try await PreviewPlaybackBenchmark.run(projectPath: path, scale: scale, outputDirectory: outputDirectory)
+                return
+            }
+            if let imagePath = argumentValue(after: "--marketing-demo", in: CommandLine.arguments) {
+                try await MarketingDemo.render(imagePath: imagePath, outputDirectory: outputDirectory)
+                return
+            }
             if CommandLine.arguments.contains("--validate-recorded-project") {
                 guard let path = argumentValue(after: "--validate-recorded-project", in: CommandLine.arguments),
                       (path as NSString).isAbsolutePath else {
                     throw E2EError.assertionFailed("--validate-recorded-project requires an absolute project.json path")
                 }
                 try await validateRecordedProject(at: URL(fileURLWithPath: path), outputDirectory: outputDirectory)
+                return
+            }
+            if CommandLine.arguments.contains("--legacy-subtitles-only") {
+                let spec = SyntheticVideoSpecification()
+                let source = outputDirectory.appendingPathComponent("legacy-source.mp4")
+                let movie = outputDirectory.appendingPathComponent("legacy-export.mp4")
+                try? FileManager.default.removeItem(at: source)
+                try await SyntheticGridVideoWriter.write(spec, to: source)
+                let project = makeProject(sourceURL: source, specification: spec)
+                _ = try await ProjectVideoRenderer.export(project: project, to: movie)
+                let difference = try await validateChapterCaptionRendering(project: project, exportedURL: movie)
+                print("PASS: legacy subtitle metadata produced a preview difference of \(difference); MP4 matches.")
+                return
+            }
+            if CommandLine.arguments.contains("--voiceover-only") {
+                var spec = SyntheticVideoSpecification(); spec.duration = 8; spec.includesAudio = false
+                let source = outputDirectory.appendingPathComponent("voiceover-silent-source.mp4")
+                try? FileManager.default.removeItem(at: source)
+                try await SyntheticGridVideoWriter.write(spec, to: source)
+                try await VoiceoverValidation.run(sourceURL: source, outputDirectory: outputDirectory)
+                return
+            }
+            if CommandLine.arguments.contains("--cursor-motion-only") {
+                var spec = SyntheticVideoSpecification(); spec.duration = 7; spec.includesAudio = false
+                let source = outputDirectory.appendingPathComponent("cursor-motion-source.mp4")
+                try? FileManager.default.removeItem(at: source)
+                try await SyntheticGridVideoWriter.write(spec, to: source)
+                try await validateCameraFraming(outputDirectory: outputDirectory)
+                try await CursorMotionValidation.run(sourceURL: source,
+                    width: spec.width, height: spec.height, duration: spec.duration,
+                    frameRate: spec.frameRate, outputDirectory: outputDirectory)
                 return
             }
             try runCoreSelfChecks()
@@ -73,6 +126,11 @@ enum FocusStudioE2E {
             // Exercise the atomic replacement path used after NSSavePanel confirms overwrite.
             try Data("stale-output".utf8).write(to: renderedURL, options: .atomic)
             let project = makeProject(sourceURL: sourceURL, specification: specification)
+            if CommandLine.arguments.contains("--region-effects-only") {
+                try await validateRegionEffectRendering(project: project, outputDirectory: outputDirectory)
+                print(#"{"status":"PASS","suite":"region-effects"}"#)
+                return
+            }
             let export = try await ProjectVideoRenderer.export(project: project, to: renderedURL)
             let validation = try await validate(
                 sourceURL: sourceURL,
@@ -88,11 +146,13 @@ enum FocusStudioE2E {
             try await CursorVisibilityValidation.run(project: project, outputDirectory: outputDirectory)
             try await PauseRecordingValidation.run(sourceURL: sourceURL, outputDirectory: outputDirectory)
             try await validateZoomTimingRendering(project: project, outputDirectory: outputDirectory)
+            try await validateSegmentFollowSpeed(project: project, outputDirectory: outputDirectory)
+            try await validateCameraFraming(outputDirectory: outputDirectory)
             try await validateZoomMotionPresetRendering(project: project, outputDirectory: outputDirectory)
+            try await validateRegionEffectRendering(project: project, outputDirectory: outputDirectory)
             let chapterCaptionDifference = try await validateChapterCaptionRendering(
                 project: project,
-                exportedURL: renderedURL,
-                outputDirectory: outputDirectory
+                exportedURL: renderedURL
             )
             try await validateTypingFocusRendering(outputDirectory: outputDirectory)
             try await validateInputHandoffRendering(outputDirectory: outputDirectory)
@@ -164,7 +224,8 @@ enum FocusStudioE2E {
             return (path as NSString).isAbsolutePath ? path : directory.appendingPathComponent(path).standardizedFileURL.path
         }
         project.sourceVideoPath = resolve(project.sourceVideoPath)!
-        project.settings.backgroundImagePath = resolve(project.settings.backgroundImagePath)
+        let background = project.settings.backgroundImagePath
+        project.settings.backgroundImagePath = BackgroundCatalog.bundled?.resolveStoredImage(background)?.path ?? resolve(background)
         if var audio = project.settings.productDemoAudio {
             audio.backgroundMusicPath = resolve(audio.backgroundMusicPath)
             audio.clickSoundPath = resolve(audio.clickSoundPath)
@@ -427,8 +488,8 @@ enum FocusStudioE2E {
             "new projects must use safe image-background defaults"
         )
         try require(
-            settings.cursorAppearance == nil && settings.resolvedCursorAppearance == .system,
-            "new projects must resolve a missing cursor appearance to the system cursor"
+            settings.resolvedCursorAppearance == .elevated,
+            "new projects must use the outlined studio cursor"
         )
 
         settings.zoomScale = 2
@@ -445,7 +506,7 @@ enum FocusStudioE2E {
         )
         try require(segments.count == 1, "one click should create one zoom segment")
         try require(abs(segments[0].start - 0.9) < 0.0001, "zoom lead-in is incorrect")
-        try require(abs(segments[0].end - 2.2) < 0.0001, "zoom hold/ease-out is incorrect")
+        try require(abs(segments[0].end - 2.3) < 0.0001, "zoom must hold for 0.8 seconds after the 0.2-second camera arrival before easing out")
 
         let before = TimelineMath.zoomState(at: 0.5, segments: segments, settings: settings)
         let active = TimelineMath.zoomState(at: 1.45, segments: segments, settings: settings)
@@ -895,8 +956,8 @@ enum FocusStudioE2E {
         var custom = ZoomTiming.applying(.easeIn(0.08), to: original, projectDuration: 10, settings: settings)
         custom = ZoomTiming.applying(.easeOut(0.75), to: custom, projectDuration: 10, settings: settings)
         let restored = try JSONDecoder().decode(ZoomSegment.self, from: JSONEncoder().encode(custom))
-        try require(restored == custom && restored.zoomEaseIn == 0.08 && restored.zoomEaseOut == 0.75, "per-block transition edits must survive save/reopen without modifying start/end")
-        try require(custom.start == original.start && custom.end == original.end, "changing zoom speed must not silently change the block's interval")
+        try require(restored == custom && restored.zoomEaseIn == 0.08 && restored.zoomEaseOut == 0.75, "per-block timing must survive save/reopen")
+        try require(custom.start == original.start && abs(ZoomTiming.resolve(custom, settings: settings).hold - inherited.hold) < 0.000001, "changing transition duration must keep the original start and readable hold")
         var slowerGlobals = settings
         slowerGlobals.zoomEaseIn = 1.5
         slowerGlobals.zoomEaseOut = 1.5
@@ -905,7 +966,7 @@ enum FocusStudioE2E {
         let inheritedWithNewGlobals = TimelineMath.zoomState(at: 1.15, segments: [legacy], settings: slowerGlobals)
         try require(abs(customState.scale - customWithNewGlobals.scale) < 0.000001 && customState.scale > 1.99 && customState.scale - inheritedWithNewGlobals.scale > 0.5, "a block's transition override must take precedence over changed global defaults")
         let reset = ZoomTiming.applying(.resetTransitions, to: custom, projectDuration: 10, settings: settings)
-        try require(reset.zoomEaseIn == nil && reset.zoomEaseOut == nil && reset.start == custom.start && reset.end == custom.end, "resetting transition overrides must restore inheritance without moving the block")
+        try require(reset.zoomEaseIn == nil && reset.zoomEaseOut == nil && reset.start == original.start && abs(reset.end - original.end) < 0.000001, "resetting transitions must restore the inherited speeds and original interval")
         var immediate = ZoomTiming.applying(.easeIn(0), to: original, projectDuration: 10, settings: settings)
         immediate = ZoomTiming.applying(.easeOut(0), to: immediate, projectDuration: 10, settings: settings)
         try require(TimelineMath.zoomState(at: immediate.start, segments: [immediate], settings: settings).scale == 2 && TimelineMath.zoomState(at: immediate.end + 0.001, segments: [immediate], settings: settings).scale == 1, "zero-second transitions must be instantaneous while preserving the selected interval")
@@ -1110,7 +1171,8 @@ enum FocusStudioE2E {
         var disabled = settings
         disabled.typingZoom = TypingZoomSettings(enabled: false)
         let clickOnly = TimelineMath.generateZoomSegments(from: [click], duration: 10, settings: disabled, typingActivity: activity)
-        try require(abs(clickOnly[0].end - (click.time + settings.zoomHold + settings.zoomEaseOut)) < 0.0001, "turning typing hold off must retain ordinary click timing")
+        let ordinaryEnd = max(0, click.time - settings.zoomLeadIn) + settings.zoomEaseIn + settings.zoomHold + settings.zoomEaseOut
+        try require(clickOnly.count == 1 && abs(clickOnly[0].end - ordinaryEnd) < 0.0001, "turning typing hold off must retain ordinary click timing")
         disabled.autoZoomEnabled = false
         try require(TimelineMath.generateZoomSegments(from: [click], duration: 10, settings: disabled, typingActivity: activity).isEmpty, "automatic zoom off must disable typing cues too")
         let clamped = TimelineMath.generateZoomSegments(from: [], duration: 1, settings: settings, typingActivity: [TypingActivity(time: 0.9, x: 0.4, y: 0.6)])
@@ -1119,7 +1181,7 @@ enum FocusStudioE2E {
         pageSettings.sourceCropInsets = SourceCropInsets(top: 0.2)
         let browserTyping = [TypingActivity(time: 1.2, x: 0.3, y: 0.12), TypingActivity(time: 5, x: 0.3, y: 0.12)]
         let pageCues = TimelineMath.generateZoomSegments(from: [ClickEvent(time: 0.5, x: 0.3, y: 0.21, button: .left)], duration: 8, settings: pageSettings, typingActivity: browserTyping)
-        try require(pageCues.count == 1 && pageCues[0].end < 2, "typing in a cropped-out browser address bar must not prolong a nearby visible product zoom")
+        try require(pageCues.count == 1 && abs(pageCues[0].end - ordinaryEnd) < 0.0001, "typing in a cropped-out browser address bar must not prolong a nearby visible product zoom")
         try require(TimelineMath.generateZoomSegments(from: [], duration: 8, settings: pageSettings, typingActivity: browserTyping).isEmpty, "cropped-out browser typing must not create camera cues")
 
         var project = RecordingProject(title: "Typing metadata", sourceVideoPath: "/tmp/input.mp4", duration: 10, sourceWidth: 960, sourceHeight: 540, clickEvents: [click], typingActivity: activity)
@@ -1276,8 +1338,7 @@ enum FocusStudioE2E {
             settings: settings
         )
 
-        // One narrated chapter spanning the click/zoom hold period (0.8–1.9 s),
-        // fully faded in between 1.08 s and 1.62 s.
+        // A legacy subtitle covers the click/zoom hold where preview and export are sampled.
         let chapters = [
             DemoChapter(
                 id: UUID(uuidString: "00000000-0000-0000-0000-00000000C4A1")!,
@@ -1498,6 +1559,152 @@ enum FocusStudioE2E {
         try require(CGImageDestinationFinalize(destination), "could not save click feedback review frame")
     }
 
+    /// Measure camera movement from a fixed purple heading in the actual frames.
+    /// The visible pointer moves independently of that landmark throughout.
+    private static func validateCameraFraming(outputDirectory: URL) async throws {
+        var spec = SyntheticVideoSpecification()
+        spec.duration = 6
+        spec.includesAudio = false
+        spec.stationaryCard = true
+        let source = outputDirectory.appendingPathComponent("camera-framing-source.mp4")
+        try? FileManager.default.removeItem(at: source)
+        try await SyntheticGridVideoWriter.write(spec, to: source)
+        var settings = ProjectSettings()
+        settings.backgroundStyle = .none
+        settings.padding = 0
+        settings.motionBlur = 0
+        settings.frameRate = spec.frameRate
+        settings.exportWidth = spec.width
+        settings.cursorAnimation = .none
+        settings.hideIdleCursor = false
+        let samples = (0...Int(spec.duration * 120)).map { index -> CursorSample in
+            let t = Double(index) / 120
+            let x: Double
+            if t < 2 {
+                let hover = 0.5 + 0.055 * sin(2 * .pi * t)
+                // A brief excursion well beyond the original dead zone, then back.
+                let probe = max(0, min(1, (0.05 - abs(t - 1)) / 0.02))
+                x = hover + (0.68 - hover) * probe
+            } else {
+                let u = min(1, (t - 2) / 1.5)
+                x = 0.5 + 0.29 * u + (t > 4.5 ? 0.007 * sin(2 * .pi * (t - 4.5)) : 0)
+            }
+            return CursorSample(time: t, x: x, y: 0.5, isDragging: false)
+        }
+        let zoom = ZoomSegment(start: 0, end: spec.duration, targetX: 0.5, targetY: 0.5,
+                               scale: 2, isInstant: true)
+        let project = RecordingProject(title: "Camera framing", sourceVideoPath: source.path,
+            duration: spec.duration, sourceWidth: spec.width, sourceHeight: spec.height,
+            cursorSamples: samples, zoomSegments: [zoom], settings: settings)
+        let preview = makeImageGenerator(for: try await ProjectVideoRenderer.prepare(project: project))
+        let movie = outputDirectory.appendingPathComponent("camera-framing.mp4")
+        _ = try await ProjectVideoRenderer.export(project: project, to: movie)
+        let encoded = AVAssetImageGenerator(asset: AVURLAsset(url: movie))
+        encoded.requestedTimeToleranceBefore = .zero
+        encoded.requestedTimeToleranceAfter = .zero
+
+        func titleCenter(_ image: CGImage) throws -> Double {
+            // A horizontal scan through the middle of the title avoids its
+            // antialiased corners and preserves full output-pixel resolution.
+            let row = CGRect(x: 0, y: image.height * 4 / 5, width: image.width, height: 3)
+            guard let strip = image.cropping(to: row) else { throw E2EError.assertionFailed("missing title row") }
+            let pixels = sampledPixels(strip, width: image.width, height: 1)
+            let purple = (0..<image.width).filter { x in
+                let r = Int(pixels[x * 4]), g = Int(pixels[x * 4 + 1]), b = Int(pixels[x * 4 + 2])
+                return b > 160 && b > r + 55 && b > g + 65
+            }
+            guard purple.count > 100, let first = purple.first, let last = purple.last else {
+                throw E2EError.assertionFailed("camera framing landmark is outside the rendered frame")
+            }
+            return Double(first + last) / 2
+        }
+        var positions: [Double] = [], maxMismatch = 0.0
+        for index in 0..<Int(spec.duration * Double(spec.frameRate)) {
+            let time = CMTime(value: Int64(index), timescale: Int32(spec.frameRate))
+            let renderedX = try titleCenter(try await encoded.image(at: time).image)
+            let previewX = try titleCenter(try await preview.image(at: time).image)
+            maxMismatch = max(maxMismatch, abs(renderedX - previewX))
+            positions.append(renderedX)
+        }
+        let quiet = positions[spec.frameRate / 2..<2 * spec.frameRate]
+        let settled = positions[(9 * spec.frameRate / 2)...]
+        let pan = positions[(2 * spec.frameRate)...(9 * spec.frameRate / 2)]
+        let steps = zip(pan, pan.dropFirst()).map { $0 - $1 }
+        let peakAcceleration = zip(steps, steps.dropFirst()).map { abs($1 - $0) }.max()!
+        let quietDrift = quiet.max()! - quiet.min()!, settledDrift = settled.max()! - settled.min()!
+        let travel = pan.first! - pan.last!, peak = steps.max()!
+        print(String(format: "Camera framing: local drift %.2f px, pan %.2f px, peak %.2f px/frame, peak acceleration %.2f px/frame², settled drift %.2f px, preview/export max difference %.2f px",
+                     quietDrift, travel, peak, peakAcceleration, settledDrift, maxMismatch))
+        try require(maxMismatch <= 2, "preview and export disagree on camera framing")
+        try require(quietDrift <= 2, "a short cursor excursion moved the camera")
+        // The test sweep moves 15.5 output px/frame at this zoom and frame rate.
+        try require(travel > 100 && steps.min()! >= -2, "sustained travel must produce a one-way pan")
+        try require(peak < 21 && peakAcceleration < 9, "camera jumps while catching up to a steady sweep")
+        try require(settledDrift <= 2, "small adjustments at the destination moved the camera")
+    }
+
+    private static func validateSegmentFollowSpeed(project: RecordingProject, outputDirectory: URL) async throws {
+        var original = project
+        original.settings.backgroundStyle = .none
+        original.settings.zoomFollowSpeed = 1
+        original.settings.zoomChainGap = 0
+        original.settings.motionBlur = 0
+        original.settings.cursorAnimation = .none
+        original.clickEvents = []
+        original.typingActivity = []
+        original.chapters = []
+        original.editCutTimes = [1.2]
+        original.zoomSegments = [0.0, 1.2].map { start in
+            ZoomSegment(start: start, end: start + 1.1, targetX: 0.35, targetY: 0.5,
+                        scale: 2.5, zoomEaseIn: 0.12, zoomEaseOut: 0.12)
+        }
+        original.cursorSamples = (0...288).map { index in
+            let time = Double(index) / 120
+            let local = time.truncatingRemainder(dividingBy: 1.2)
+            let sweep = min(1, max(0, (local - 0.25) / 0.55))
+            return CursorSample(time: time, x: 0.35 + 0.38 * sweep, y: 0.5)
+        }
+        var edited = original
+        edited.zoomSegments[1].zoomFollowSpeed = 0.25
+        edited = try JSONDecoder().decode(RecordingProject.self, from: JSONEncoder().encode(edited))
+        var cleared = edited
+        cleared.zoomSegments[1].zoomFollowSpeed = nil
+
+        let originalPreview = makeImageGenerator(for: try await ProjectVideoRenderer.prepare(project: original))
+        let editedPreview = makeImageGenerator(for: try await ProjectVideoRenderer.prepare(project: edited))
+        let clearedPreview = makeImageGenerator(for: try await ProjectVideoRenderer.prepare(project: cleared))
+        let url = outputDirectory.appendingPathComponent("focus-studio-segment-follow-speed.mp4")
+        _ = try await ProjectVideoRenderer.export(project: edited, to: url)
+        let encoded = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        encoded.requestedTimeToleranceBefore = .zero
+        encoded.requestedTimeToleranceAfter = .zero
+        // At the viewport edge both speeds can produce the same framing.
+        // Check the whole cue for sustained visible motion at its own speed.
+        let selected = edited.zoomSegments[1]
+        let rate = edited.settings.frameRate
+        let frameCount = Int64(ceil(edited.duration * Double(rate)))
+        var changedFrames: [Int64] = []
+        for index in 0..<frameCount {
+            let time = CMTime(value: index, timescale: Int32(rate))
+            let before = try await originalPreview.image(at: time).image
+            let after = try await editedPreview.image(at: time).image
+            let reset = try await clearedPreview.image(at: time).image
+            let movie = try await encoded.image(at: time).image
+            try require(imageDifference(before, reset).meanAbsolute < 0.001,
+                        "clearing a segment follow speed must restore the original camera at frame \(index)")
+            try require(imageDifference(after, movie).meanAbsolute < 3,
+                        "segment follow speed must match between preview and export at frame \(index)")
+            let change = imageDifference(before, after).meanAbsolute
+            if (selected.start..<selected.end).contains(time.seconds) {
+                if change > 3 { changedFrames.append(index) }
+            } else {
+                try require(change < 0.001, "a segment follow speed must not affect the other shot or the overview")
+            }
+        }
+        try require(zip(changedFrames, changedFrames.dropFirst()).contains { $1 == $0 + 1 },
+                    "a slower follow speed must visibly affect consecutive frames of the selected segment")
+    }
+
     private static func validateZoomTimingRendering(project: RecordingProject, outputDirectory: URL) async throws {
         var fast = project
         fast.title = "Zoom timing — fast transitions, long duration"
@@ -1508,13 +1715,16 @@ enum FocusStudioE2E {
         fast.settings.motionBlur = 0
         fast.settings.screenAnimation = .focused
         let base = ZoomSegment(start: 0.25, end: 2.125, targetX: 0.32, targetY: 0.63, scale: 2, kind: .manual)
-        var fastCue = ZoomTiming.applying(.easeIn(0.1), to: base, projectDuration: fast.duration, settings: fast.settings)
-        fastCue = ZoomTiming.applying(.easeOut(0.1), to: fastCue, projectDuration: fast.duration, settings: fast.settings)
+        // Transition edits normally preserve the hold. Give each preset the
+        // same total interval to isolate the effect of its speed on the movie.
+        let interval = base.end - base.start
+        let fastCue = ZoomTiming.applying(.pacing(easeIn: 0.1, hold: interval - 0.2, easeOut: 0.1),
+                                         to: base, projectDuration: fast.duration, settings: fast.settings)
         fast.zoomSegments = [fastCue]
         var slow = fast
         slow.title = "Zoom timing — slow transitions, same duration"
-        var slowCue = ZoomTiming.applying(.easeIn(0.8), to: fastCue, projectDuration: slow.duration, settings: slow.settings)
-        slowCue = ZoomTiming.applying(.easeOut(0.8), to: slowCue, projectDuration: slow.duration, settings: slow.settings)
+        let slowCue = ZoomTiming.applying(.pacing(easeIn: 0.8, hold: interval - 1.6, easeOut: 0.8),
+                                         to: base, projectDuration: slow.duration, settings: slow.settings)
         slow.zoomSegments = [slowCue]
         var brief = fast
         brief.title = "Zoom timing — same speed, shorter duration"
@@ -1671,140 +1881,246 @@ enum FocusStudioE2E {
         }
     }
 
-    /// Chapter captions are part of the shared compositor: the pill must show
-    /// only while its chapter is active, fade in, honour position/enabled
-    /// state, render CJK text, and match between preview and export.
-    private static func validateChapterCaptionRendering(
-        project: RecordingProject,
-        exportedURL: URL,
-        outputDirectory: URL
-    ) async throws -> Double {
-        guard let chapter = project.chapters?.first else {
-            throw E2EError.assertionFailed("the synthetic project must carry a chapter")
-        }
-        var baselineProject = project
-        baselineProject.chapters = nil
-        let captioned = makeImageGenerator(for: try await ProjectVideoRenderer.prepare(project: project))
-        let baseline = makeImageGenerator(for: try await ProjectVideoRenderer.prepare(project: baselineProject))
-        let sampleRows = 135
-
-        // Frame-aligned probes (k/24) keep composition and encoded frames in step.
-        let insideTime = CMTime(value: 32, timescale: 24)
-        let (captionFrame, _) = try await captioned.image(at: insideTime)
-        let (baselineFrame, _) = try await baseline.image(at: insideTime)
-        let inside = imageDifference(captionFrame, baselineFrame)
-        try require(
-            inside.meanAbsolute > 0.3 && inside.changedPixels >= 80,
-            "the caption pill must visibly change the frame during its chapter (mean \(inside.meanAbsolute), pixels \(inside.changedPixels))"
-        )
-        guard let bottomRows = changedRowBounds(captionFrame, baselineFrame) else {
-            throw E2EError.assertionFailed("could not locate the caption pill")
-        }
-        try require(
-            bottomRows.first >= Int(Double(sampleRows) * 0.6),
-            "a bottom caption must only touch the lower part of the canvas (rows \(bottomRows))"
-        )
-
-        var outsideDifference = 0.0
-        for frame in [7, 54] as [CMTimeValue] {
-            let time = CMTime(value: frame, timescale: 24)
-            let (withChapter, _) = try await captioned.image(at: time)
-            let (without, _) = try await baseline.image(at: time)
-            let difference = imageDifference(withChapter, without).meanAbsolute
-            outsideDifference = max(outsideDifference, difference)
-            try require(difference < 0.05, "frames outside the chapter must be unchanged at \(time.seconds)s (\(difference))")
-        }
-
-        // 0.875 s is 0.075 s into the chapter: the pill is at roughly 12% opacity.
-        let fadeTime = CMTime(value: 21, timescale: 24)
-        let (fadeFrame, _) = try await captioned.image(at: fadeTime)
-        let (fadeBaseline, _) = try await baseline.image(at: fadeTime)
-        let fading = imageDifference(fadeFrame, fadeBaseline).meanAbsolute
-        try require(
-            fading > 0.02 && fading < inside.meanAbsolute * 0.6,
-            "the caption must fade in rather than pop (fading \(fading), visible \(inside.meanAbsolute))"
-        )
-
-        let exportedGenerator = AVAssetImageGenerator(asset: AVURLAsset(url: exportedURL))
-        exportedGenerator.appliesPreferredTrackTransform = true
-        exportedGenerator.requestedTimeToleranceBefore = .zero
-        exportedGenerator.requestedTimeToleranceAfter = .zero
-        let (exportedFrame, _) = try await exportedGenerator.image(at: insideTime)
-        let previewExportDifference = imageDifference(captionFrame, exportedFrame).meanAbsolute
-        try require(previewExportDifference < 3, "caption preview and exported MP4 must match apart from compression (\(previewExportDifference))")
-        let (exportedBaselineTime, _) = try await exportedGenerator.image(at: CMTime(value: 7, timescale: 24))
-        let (previewBaselineTime, _) = try await captioned.image(at: CMTime(value: 7, timescale: 24))
-        try require(imageDifference(exportedBaselineTime, previewBaselineTime).meanAbsolute < 3, "exported frames before the chapter must still match the preview")
-        let reviewURL = outputDirectory.appendingPathComponent("focus-studio-chapter-caption.png")
-        try writeReviewFrame(exportedFrame, to: reviewURL)
-
-        // Top placement, larger size, no number, Chinese text.
-        var topProject = project
-        topProject.settings.captionStyle = CaptionStyle(position: .top, scale: 1.2, showsChapterNumber: false)
-        topProject.chapters = [DemoChapter(start: chapter.start, end: chapter.end, title: "第一章", caption: "每次点击都会自动放大")]
-        let restoredTop = try JSONDecoder().decode(RecordingProject.self, from: JSONEncoder().encode(topProject))
-        try require(restoredTop.chapters == topProject.chapters && restoredTop.settings.captionStyle == topProject.settings.captionStyle, "chapters and caption style must survive save/reopen")
-        let top = makeImageGenerator(for: try await ProjectVideoRenderer.prepare(project: restoredTop))
-        let (topFrame, _) = try await top.image(at: insideTime)
-        let topDifference = imageDifference(topFrame, baselineFrame)
-        try require(topDifference.changedPixels >= 80, "a Chinese caption at the top must render visibly (\(topDifference.changedPixels) pixels)")
-        guard let topRows = changedRowBounds(topFrame, baselineFrame) else {
-            throw E2EError.assertionFailed("could not locate the top caption pill")
-        }
-        try require(
-            topRows.last <= Int(Double(sampleRows) * 0.4),
-            "a top caption must only touch the upper part of the canvas (rows \(topRows))"
-        )
-        try require(imageDifference(topFrame, captionFrame).meanAbsolute > 0.3, "moving the caption to the top must change the frame")
-        try writeReviewFrame(topFrame, to: outputDirectory.appendingPathComponent("focus-studio-chapter-caption-top.png"))
-
-        var disabledProject = project
-        disabledProject.chapters?[0].isEnabled = false
-        let disabled = makeImageGenerator(for: try await ProjectVideoRenderer.prepare(project: disabledProject))
-        let (disabledFrame, _) = try await disabled.image(at: insideTime)
-        try require(imageDifference(disabledFrame, baselineFrame).meanAbsolute < 0.05, "a disabled chapter must not render")
-
-        let report = ChapterCaptionValidationReport(
-            status: "PASS",
-            visibleDifference: inside.meanAbsolute,
-            visibleChangedPixels: inside.changedPixels,
-            fadeDifference: fading,
-            outsideDifference: outsideDifference,
-            previewExportDifference: previewExportDifference,
-            bottomRows: [bottomRows.first, bottomRows.last],
-            topRows: [topRows.first, topRows.last],
-            reviewFramePath: reviewURL.path
-        )
-        try Data(try jsonString(report).utf8).write(
-            to: outputDirectory.appendingPathComponent("focus-studio-chapter-caption-report.json"),
-            options: .atomic
-        )
-        return inside.meanAbsolute
-    }
-
-    /// First and last sampled rows (0 = top) where two frames differ noticeably.
-    private static func changedRowBounds(_ lhs: CGImage, _ rhs: CGImage) -> (first: Int, last: Int)? {
-        let width = 240
-        let height = 135
-        let lhsPixels = sampledPixels(lhs, width: width, height: height)
-        let rhsPixels = sampledPixels(rhs, width: width, height: height)
-        var first: Int?
-        var last: Int?
-        for row in 0..<height {
-            for column in 0..<width {
-                let offset = (row * width + column) * 4
-                let red = abs(Int(lhsPixels[offset]) - Int(rhsPixels[offset]))
-                let green = abs(Int(lhsPixels[offset + 1]) - Int(rhsPixels[offset + 1]))
-                let blue = abs(Int(lhsPixels[offset + 2]) - Int(rhsPixels[offset + 2]))
-                if max(red, green, blue) >= 24 {
-                    if first == nil { first = row }
-                    last = row
-                    break
+    /// Exercise the actual AVFoundation frame graph for capture, imported video
+    /// and stills, including crop coordinates and a simultaneous camera zoom.
+    private static func validateRegionEffectRendering(
+        project: RecordingProject, outputDirectory: URL
+    ) async throws {
+        var base = project
+        base.title = "Local highlight validation"
+        base.zoomSegments = []
+        base.chapters = nil
+        base.typingActivity = []
+        base.clickEvents = []
+        base.cursorSamples = []
+        base.settings.showCursor = false
+        base.settings.showClickRing = false
+        base.settings.motionBlur = 0
+        base.settings.zoomFollowsCursor = 0
+        let clip = DemoVideoClip(sourceStart: 0, sourceEnd: project.duration)
+        base.videoClips = [clip]
+        let stillURL = outputDirectory.appendingPathComponent("region-effect-source.png")
+        let source = AVAssetImageGenerator(asset: AVURLAsset(url: URL(fileURLWithPath: project.sourceVideoPath)))
+        let (sourceFrame, _) = try await source.image(at: .zero)
+        try writeReviewFrame(sourceFrame, to: stillURL)
+        let probes = [0.125, 0.375, 0.75, 1.25, 1.875, 2.25]
+        var results: [[String: Any]] = []
+        for variant in ["spotlight", "lift", "tilt", "perspective", "magnify", "outline", "cropped-zoom", "imported-video", "imported-image"] {
+            var fixture = base
+            if variant == "cropped-zoom" {
+                fixture.settings.sourceCropInsets = SourceCropInsets(top: 0.12, leading: 0.08, bottom: 0.06, trailing: 0.04)
+                fixture.zoomSegments = [ZoomSegment(start: 0, end: project.duration,
+                    targetX: 0.5, targetY: 0.5, scale: 1.3, kind: .manual,
+                    zoomEaseIn: 0.2, zoomEaseOut: 0.2)]
+            }
+            if variant.hasPrefix("imported-") {
+                let still = variant == "imported-image"
+                let media = DemoMediaAsset(title: variant,
+                    filePath: still ? stillURL.path : project.sourceVideoPath,
+                    kind: still ? .image : .video, duration: still ? 0 : project.duration,
+                    width: project.sourceWidth, height: project.sourceHeight)
+                fixture.mediaAssets = [media]
+                fixture.videoClips![0].mediaAssetID = media.id
+                // Imported pixels must not inherit the capture crop.
+                fixture.settings.sourceCropInsets = SourceCropInsets(top: 0.2, leading: 0.1)
+            }
+            let preset: RegionEffectPreset = RegionEffectPreset(rawValue: variant)
+                ?? (variant == "cropped-zoom" ? .spotlight : (variant == "imported-image" ? .magnify : .perspective))
+            let cue = RegionEffect(clipID: clip.id, sourceStart: 0.25, sourceEnd: 2.125,
+                rect: NormalizedRegionRect(x: 0.2, y: 0.2, width: 0.4, height: 0.4),
+                preset: preset, background: variant == "imported-image" ? .blur : .dim,
+                scale: 1.6, intensity: 0.65, easeIn: 0.5, easeOut: 0.4)
+            let baseline = makeImageGenerator(for: try await ProjectVideoRenderer.prepare(project: fixture))
+            fixture.regionEffects = [cue]
+            let restored = try JSONDecoder().decode(RecordingProject.self, from: JSONEncoder().encode(fixture))
+            try require(restored.regionEffects == [cue], "local highlights must survive save/reopen")
+            let preview = makeImageGenerator(for: try await ProjectVideoRenderer.prepare(project: restored))
+            let output = outputDirectory.appendingPathComponent("focus-studio-region-\(variant).mp4")
+            _ = try await ProjectVideoRenderer.export(project: restored, to: output)
+            let exported = AVAssetImageGenerator(asset: AVURLAsset(url: output))
+            exported.requestedTimeToleranceBefore = .zero
+            exported.requestedTimeToleranceAfter = .zero
+            var largestDifference = 0.0
+            var maximumPreviewExportDifference = 0.0
+            for seconds in probes {
+                let time = CMTime(seconds: seconds, preferredTimescale: 600)
+                let (previewFrame, _) = try await preview.image(at: time)
+                let (exportedFrame, _) = try await exported.image(at: time)
+                let (baseFrame, _) = try await baseline.image(at: time)
+                let consistency = imageDifference(previewFrame, exportedFrame).meanAbsolute
+                maximumPreviewExportDifference = max(maximumPreviewExportDifference, consistency)
+                try require(consistency < 3, "\(variant) region preview/export diverged at \(seconds)s")
+                let difference = imageDifference(previewFrame, baseFrame).meanAbsolute
+                if seconds < cue.sourceStart || seconds > cue.sourceEnd {
+                    try require(difference < 0.05, "\(variant) region did not restore the original frame")
+                } else {
+                    largestDifference = max(largestDifference, difference)
+                }
+                if seconds == 0.375 || seconds == 1.25 {
+                    try writeReviewFrame(exportedFrame, to: outputDirectory.appendingPathComponent(
+                        "focus-studio-region-\(variant)-\(seconds).png"))
+                }
+                if (variant == "spotlight" || variant == "cropped-zoom"), seconds == 1.25 {
+                    let geometry = ProjectVideoRenderer.geometry(for: restored)
+                    let screen = geometry.screenFrame
+                    var clearCenter = CGPoint(x: 0.4, y: 0.4)
+                    if variant == "cropped-zoom" {
+                        let crop = restored.settings.sourceCropInsets!
+                        var zoom = restored.zoomSegments[0]
+                        let focus = crop.croppedPoint(x: zoom.targetX, y: zoom.targetY)!
+                        zoom.targetX = focus.x; zoom.targetY = focus.y
+                        let size = crop.sourceRect(in: CGSize(width: restored.sourceWidth, height: restored.sourceHeight)).size
+                        let camera = ZoomFrameTransform(state: TimelineMath.zoomState(at: seconds,
+                            segments: [zoom], settings: restored.settings), width: size.width, height: size.height)
+                        let cropped = crop.croppedPoint(x: clearCenter.x, y: clearCenter.y)!
+                        clearCenter = camera.mappedPoint(x: cropped.x, y: cropped.y)
+                    }
+                    let clearArea = CGRect(x: screen.minX + screen.width * clearCenter.x - 8,
+                        y: geometry.outputSize.height - screen.maxY + screen.height * clearCenter.y - 8,
+                        width: 16, height: 16).integral
+                    guard let selected = previewFrame.cropping(to: clearArea),
+                          let untouched = baseFrame.cropping(to: clearArea) else {
+                        throw E2EError.assertionFailed("could not inspect selected region")
+                    }
+                    try require(imageDifference(selected, untouched).meanAbsolute < 0.1,
+                        "\(variant) spotlight must preserve the source pixels at the correctly mapped selection")
                 }
             }
+            try require(largestDifference > 1, "\(variant) region effect was not visible")
+            results.append(["variant": variant, "output": output.path,
+                "maximumPreviewExportDifference": maximumPreviewExportDifference,
+                "largestEffectDifference": largestDifference])
         }
-        guard let first, let last else { return nil }
-        return (first, last)
+        // A zero background strength is exactly "none", including during
+        // entry/exit. The foreground card animation must remain enabled.
+        var zeroIntensityChecks: [[String: Any]] = []
+        let original = makeImageGenerator(for: try await ProjectVideoRenderer.prepare(project: base))
+        for preset in RegionEffectPreset.allCases {
+            var zero = base
+            zero.regionEffects = [RegionEffect(clipID: clip.id, sourceStart: 0.25, sourceEnd: 2.125,
+                rect: NormalizedRegionRect(x: 0.2, y: 0.2, width: 0.4, height: 0.4),
+                preset: preset, background: .blur, scale: 1.6, intensity: 0,
+                easeIn: 0.5, easeOut: 0.4)]
+            var none = zero
+            none.regionEffects![0].background = .none
+            let zeroFrames = makeImageGenerator(for: try await ProjectVideoRenderer.prepare(project: zero))
+            let noneFrames = makeImageGenerator(for: try await ProjectVideoRenderer.prepare(project: none))
+            var maximumDifference = 0.0
+            for seconds in probes {
+                let time = CMTime(seconds: seconds, preferredTimescale: 600)
+                let (zeroFrame, _) = try await zeroFrames.image(at: time)
+                let (noneFrame, _) = try await noneFrames.image(at: time)
+                let difference = imageDifference(zeroFrame, noneFrame).meanAbsolute
+                maximumDifference = max(maximumDifference, difference)
+                try require(difference < 0.05,
+                    "\(preset) blur intensity zero must preserve the unprocessed background at \(seconds)s")
+                if preset != .spotlight, seconds == 1.25 {
+                    let (originalFrame, _) = try await original.image(at: time)
+                    try require(imageDifference(zeroFrame, originalFrame).meanAbsolute > (preset == .outline ? 0.05 : 1),
+                        "\(preset) intensity zero must not disable the foreground emphasis")
+                }
+            }
+            zeroIntensityChecks.append(["preset": preset.rawValue, "probes": probes.count,
+                "maximumDifferenceFromNone": maximumDifference])
+        }
+        // A routed synthetic pointer appears only at the lifted hotspot, never
+        // once in the background and again on the foreground card.
+        var pointerProject = base
+        pointerProject.settings.showCursor = true
+        pointerProject.settings.cursorScale = 1
+        pointerProject.cursorSamples = [CursorSample(time: 0, x: 0.25, y: 0.4),
+                                        CursorSample(time: project.duration, x: 0.25, y: 0.4)]
+        pointerProject.regionEffects = [RegionEffect(clipID: clip.id, sourceStart: 0.25, sourceEnd: 2.125,
+            rect: NormalizedRegionRect(x: 0.2, y: 0.2, width: 0.4, height: 0.4), preset: .lift,
+            scale: 1.6)]
+        let pointer = makeImageGenerator(for: try await ProjectVideoRenderer.prepare(project: pointerProject))
+        pointerProject.settings.showCursor = false
+        let noPointer = makeImageGenerator(for: try await ProjectVideoRenderer.prepare(project: pointerProject))
+        let time = CMTime(seconds: 1.25, preferredTimescale: 600)
+        let (withPointer, _) = try await pointer.image(at: time)
+        let (withoutPointer, _) = try await noPointer.image(at: time)
+        let geometry = ProjectVideoRenderer.geometry(for: pointerProject)
+        let screen = geometry.screenFrame
+        func pointerProbe(x: Double) -> CGRect {
+            CGRect(x: screen.minX + screen.width * x - 3,
+                y: geometry.outputSize.height - screen.maxY + screen.height * 0.4 - 3,
+                width: 25, height: 34).integral
+        }
+        guard let oldWith = withPointer.cropping(to: pointerProbe(x: 0.25)),
+              let oldWithout = withoutPointer.cropping(to: pointerProbe(x: 0.25)),
+              let newWith = withPointer.cropping(to: pointerProbe(x: 0.16)),
+              let newWithout = withoutPointer.cropping(to: pointerProbe(x: 0.16)) else {
+            throw E2EError.assertionFailed("could not inspect lifted pointer")
+        }
+        try require(imageDifference(oldWith, oldWithout).meanAbsolute < 0.1,
+            "lifted pointer left a duplicate at its original hotspot")
+        try require(imageDifference(newWith, newWithout).meanAbsolute > 0.1,
+            "lifted pointer did not follow the selected region")
+        try writeReviewFrame(withPointer, to: outputDirectory.appendingPathComponent("focus-studio-region-pointer.png"))
+        // This measures warm offline frame extraction (seek/decode plus the
+        // actual CI composition), not native timeline interaction or UI FPS.
+        // Report distributions, never impose a machine-dependent threshold.
+        var benchmarks: [[String: Any]] = []
+        for variant in ["baseline", "lift-dim", "tilt-blur"] {
+            var benchmark = base
+            if variant != "baseline" {
+                benchmark.regionEffects = [RegionEffect(clipID: clip.id,
+                    sourceStart: 0, sourceEnd: project.duration,
+                    rect: NormalizedRegionRect(x: 0.2, y: 0.2, width: 0.4, height: 0.4),
+                    preset: variant == "lift-dim" ? .lift : .tilt,
+                    background: variant == "lift-dim" ? .dim : .blur,
+                    scale: 1.6, easeIn: 0.5, easeOut: 0.4)]
+            }
+            let prepared = try await ProjectVideoRenderer.prepare(project: benchmark)
+            let frames = makeImageGenerator(for: prepared)
+            var elapsed: [Double] = []
+            for index in 0..<38 {
+                let frame = index < 6 ? index : index - 6
+                let seconds = 0.05 + Double(frame) / 32 * (project.duration - 0.1)
+                let started = ProcessInfo.processInfo.systemUptime
+                let (image, _) = try await frames.image(at: CMTime(seconds: seconds, preferredTimescale: 60_000))
+                try require(image.width == Int(prepared.geometry.outputSize.width), "benchmark frame has wrong dimensions")
+                let milliseconds = (ProcessInfo.processInfo.systemUptime - started) * 1_000
+                if index >= 6 { elapsed.append(milliseconds) }
+            }
+            elapsed.sort()
+            benchmarks.append(["variant": variant, "samples": elapsed.count,
+                "medianMilliseconds": elapsed[elapsed.count / 2],
+                "p95Milliseconds": elapsed[Int((Double(elapsed.count - 1) * 0.95).rounded(.up))],
+                "width": prepared.geometry.outputSize.width, "height": prepared.geometry.outputSize.height])
+        }
+        let report = try JSONSerialization.data(withJSONObject: ["status": "PASS", "variants": results,
+            "zeroIntensityBackgroundChecks": zeroIntensityChecks,
+            "warmOfflineFrameExtraction": benchmarks,
+            "benchmarkScope": "AVAssetImageGenerator seek/decode and actual CI composition; excludes prepare; 6 warm-up and 32 measured frames; not UI FPS"],
+            options: [.prettyPrinted, .sortedKeys])
+        try report.write(to: outputDirectory.appendingPathComponent("focus-studio-region-report.json"))
+    }
+
+    /// Legacy subtitle metadata must have no effect on preview or exported pixels.
+    private static func validateChapterCaptionRendering(
+        project: RecordingProject, exportedURL: URL
+    ) async throws -> Double {
+        guard let chapter = project.chapters?.first, !chapter.caption.isEmpty else {
+            throw E2EError.assertionFailed("missing legacy subtitle fixture")
+        }
+        let reopened = try JSONDecoder().decode(RecordingProject.self, from: JSONEncoder().encode(project))
+        var baseline = reopened
+        baseline.chapters = nil
+        let preview = makeImageGenerator(for: try await ProjectVideoRenderer.prepare(project: reopened))
+        let clean = makeImageGenerator(for: try await ProjectVideoRenderer.prepare(project: baseline))
+        let time = CMTime(value: 32, timescale: 24)
+        let (frame, _) = try await preview.image(at: time)
+        let (expected, _) = try await clean.image(at: time)
+        let difference = imageDifference(frame, expected)
+        try require(difference.changedPixels == 0, "legacy subtitles changed the preview")
+        let exported = AVAssetImageGenerator(asset: AVURLAsset(url: exportedURL))
+        exported.appliesPreferredTrackTransform = true
+        exported.requestedTimeToleranceBefore = .zero
+        exported.requestedTimeToleranceAfter = .zero
+        let (encoded, _) = try await exported.image(at: time)
+        try require(imageDifference(encoded, expected).meanAbsolute < 3, "export differs from the clean preview")
+        return difference.meanAbsolute
     }
 
     private static func validateTypingFocusRendering(outputDirectory: URL) async throws {
@@ -2250,6 +2566,7 @@ private struct SyntheticVideoSpecification {
     let frameRate = 24
     var duration = 2.4
     var includesAudio = true
+    var stationaryCard = false
     let audioSampleRate = 48_000
 }
 
@@ -2318,7 +2635,7 @@ private enum SyntheticGridVideoWriter {
             }
             drawGrid(
                 into: pixelBuffer,
-                frameIndex: frameIndex,
+                frameIndex: specification.stationaryCard ? frameCount / 2 : frameIndex,
                 frameCount: frameCount,
                 width: specification.width,
                 height: specification.height
@@ -2688,18 +3005,6 @@ private struct ZoomTimingValidationReport: Codable {
     let variants: [ZoomTimingVariantCheck]
     let maximumPreviewExportDifference: Double
     let frameComparisons: [ZoomTimingFrameComparison]
-}
-
-private struct ChapterCaptionValidationReport: Codable {
-    let status: String
-    let visibleDifference: Double
-    let visibleChangedPixels: Int
-    let fadeDifference: Double
-    let outsideDifference: Double
-    let previewExportDifference: Double
-    let bottomRows: [Int]
-    let topRows: [Int]
-    let reviewFramePath: String
 }
 
 private struct ZoomTimingVariantCheck: Codable {

@@ -462,6 +462,8 @@ public protocol AppControlling: AnyObject, Sendable {
     var libraryDirectory: URL { get }
     /// The project shown in the editor, or nil when the editor is closed.
     var openProjectID: UUID? { get }
+    /// The zoom selected on the open project's timeline or in its inspector.
+    var selectedEditorZoomID: UUID? { get }
     func openProject(id: UUID) throws
     func closeEditor()
     var bundledMusicTracks: [AIMusicTrack] { get }
@@ -476,6 +478,10 @@ public protocol AppControlling: AnyObject, Sendable {
     /// editor (saving and closing any open project first), as Import video
     /// does. A nil title is the file name.
     func importVideo(from url: URL, title: String?) async throws -> RecordingProject
+    /// Copies a narration file into this project without changing its audio mix.
+    func importVoiceover(from url: URL, projectID: UUID) async throws -> VoiceoverClip
+    /// Roll back fresh imports that were never committed to the project.
+    func discardImportedVoiceovers(_ clips: [VoiceoverClip], projectID: UUID) async
     /// Create an independent, editable cut while preserving the source project.
     func createDemoCut(projectID: UUID, keepRanges: [DemoKeepRange], title: String?) async throws -> RecordingProject
     /// Apply one validated video-track edit. Its first call may open a new
@@ -513,6 +519,13 @@ public protocol AppControlling: AnyObject, Sendable {
 }
 
 extension AppControlling {
+    public var selectedEditorZoomID: UUID? { nil }
+
+    public func discardImportedVoiceovers(_ clips: [VoiceoverClip], projectID: UUID) async {}
+    public func importVoiceover(from url: URL, projectID: UUID) async throws -> VoiceoverClip {
+        throw AIToolError.failed("Importing voiceover is unavailable in this app.")
+    }
+
     public func createDemoCut(projectID: UUID, keepRanges: [DemoKeepRange], title: String?) async throws -> RecordingProject {
         throw AIToolError.failed("Creating an editable demo cut is unavailable in this app.")
     }
@@ -739,6 +752,7 @@ extension AIToolSupport {
     static func zoomLine(_ segment: ZoomSegment) -> String {
         var text = "\(seconds(segment.start))–\(seconds(segment.end)) s at (\(String(format: "%.2f", segment.targetX)), \(String(format: "%.2f", segment.targetY))) ×\(String(format: "%.2f", segment.scale)) \(segment.kind.rawValue), motion \(segment.motionPreset.rawValue)"
         if !segment.isEnabled { text += " (disabled)" }
+        if let speed = segment.zoomFollowSpeed { text += ", follow \(seconds(speed))×" }
         return text
     }
 }
@@ -1577,7 +1591,7 @@ public struct AddZoomTool: AIAssistantTool {
     public let name = "add_zoom"
     public let summary = "Add a manual zoom with an optional motion preset to the open project: the camera moves to (x, y) on the recording between start and end seconds. Existing automatic zooms stay."
 
-    static let minimumDuration = 0.2
+    static let minimumDuration = ZoomToolTimingSupport.minimumDuration
     static let scaleRange = 1.1...3.0
 
     public init() {}
@@ -1593,6 +1607,7 @@ public struct AddZoomTool: AIAssistantTool {
                 "y": ["type": "number", "minimum": 0, "maximum": 1, "description": "Vertical centre, 0 = top, 1 = bottom."],
                 "scale": ["type": "number", "minimum": 1.1, "maximum": 3, "description": "Magnification, from 1.1 to 3; by default the project's zoom scale."],
                 "motion_preset": ZoomMotionToolSupport.property,
+                "follow_speed": ZoomMotionToolSupport.followSpeedProperty,
             ],
         ]
     }
@@ -1605,6 +1620,7 @@ public struct AddZoomTool: AIAssistantTool {
         let arguments = AIToolArguments(raw)
         let project = try await AIToolSupport.requireProject(context)
         let motionPreset = try ZoomMotionToolSupport.requested(arguments) ?? .classic
+        let speed = try ZoomMotionToolSupport.followSpeed(arguments)
         func number(_ key: String) throws -> Double {
             guard arguments.has(key) else { throw AIToolError.invalidArgument("Missing required argument \"\(key)\".") }
             guard let value = arguments.double(key) else { throw AIToolError.invalidArgument("\"\(key)\" must be a number.") }
@@ -1618,7 +1634,7 @@ public struct AddZoomTool: AIAssistantTool {
         guard start >= 0, end <= duration + 0.001 else {
             throw AIToolError.invalidArgument("start and end must lie within 0–\(AIToolSupport.seconds(duration)) s (got \(AIToolSupport.seconds(start))–\(AIToolSupport.seconds(end))).")
         }
-        guard end - start >= Self.minimumDuration else {
+        guard ZoomToolTimingSupport.meetsMinimumDuration(start: start, end: end) else {
             throw AIToolError.invalidArgument("end must be at least \(Self.minimumDuration) s after start.")
         }
         guard (0...1).contains(x), (0...1).contains(y) else {
@@ -1631,11 +1647,11 @@ public struct AddZoomTool: AIAssistantTool {
             scale = requested.clamped(to: Self.scaleRange)
             if scale != requested { notes.append("scale clamped to \(String(format: "%.2f", scale))") }
         }
-        let segment = ZoomSegment(start: start, end: min(end, duration), targetX: x, targetY: y, scale: scale, kind: .manual, motionPreset: motionPreset)
-        let updated = try await AIToolSupport.edit(context, projectID: project.id) { current -> (index: Int, count: Int) in
+        let segment = ZoomSegment(start: start, end: min(end, duration), targetX: x, targetY: y, scale: scale, kind: .manual, zoomFollowSpeed: speed, motionPreset: motionPreset)
+        let updated = try await AIToolSupport.edit(context, projectID: project.id) { current -> (index: Int, count: Int, zoom: AIJSONValue) in
             current.zoomSegments.append(segment)
             let index = AIToolSupport.orderedZooms(current).first { $0.segment.id == segment.id }?.index ?? current.zoomSegments.count
-            return (index, current.zoomSegments.count)
+            return (index, current.zoomSegments.count, AIProjectReport.zoomData(index: index, segment: segment, settings: current.settings))
         }
         var text = "Added zoom #\(updated.index): \(AIToolSupport.zoomLine(segment)). The project now has \(updated.count) zooms."
         if !notes.isEmpty { text += " (\(notes.joined(separator: ", ")))" }
@@ -1643,7 +1659,7 @@ public struct AddZoomTool: AIAssistantTool {
             "project_id": AIJSONValue(project.id.uuidString),
             "index": AIJSONValue(updated.index),
             "zoom_id": AIJSONValue(segment.id.uuidString),
-            "zoom": AIProjectReport.zoomData(index: updated.index, segment: segment),
+            "zoom": updated.zoom,
             "zoom_count": AIJSONValue(updated.count),
             "notes": .array(notes.map { AIJSONValue($0) }),
         ]
@@ -1736,7 +1752,7 @@ struct RemoveZoomTool: AIAssistantTool {
         }
         let data: AIJSONValue = [
             "project_id": AIJSONValue(project.id.uuidString),
-            "removed": AIProjectReport.zoomData(index: index, segment: entry.segment),
+            "removed": AIProjectReport.zoomData(index: index, segment: entry.segment, settings: project.settings),
             "removed_count": 1,
             "remaining": AIJSONValue(remaining),
         ]
@@ -1748,7 +1764,7 @@ struct RemoveZoomTool: AIAssistantTool {
 
 struct SetZoomStyleTool: AIAssistantTool {
     let name = "set_zoom_style"
-    let summary = "Tune how zooms move: screen animation, zoom scale, click hold, ease in/out durations, how nearby clicks are chained, and whether automatic zooms are on. Only the given keys change."
+    let summary = "Tune how zooms move: screen animation, zoom scale, readable hold at full zoom, ease in/out durations, how nearby clicks are chained, and whether automatic zooms are on. Timing edits preserve manual cues; automatic cues keep their hold when transition speeds change."
 
     static let allowedKeys = ["screenAnimation", "zoomScale", "zoomHold", "zoomEaseIn", "zoomEaseOut", "zoomChainGap", "autoZoomEnabled"]
     static let ranges: [String: ClosedRange<Double>] = [
@@ -1763,11 +1779,11 @@ struct SetZoomStyleTool: AIAssistantTool {
             "type": "object",
             "properties": [
                 "screenAnimation": ["type": "string", "enum": ScreenAnimationStyle.allCases.map(\.rawValue)],
-                "zoomScale": ["type": "number", "minimum": 1.1, "maximum": 3, "description": "Default magnification for automatic zooms and new manual zooms, from 1.1 to 3."],
-                "zoomHold": ["type": "number", "minimum": 0.2, "maximum": 3, "description": "Seconds an automatic zoom stays on a click, from 0.2 to 3."],
-                "zoomEaseIn": ["type": "number", "minimum": 0.05, "maximum": 1, "description": "Seconds to zoom in, from 0.05 to 1."],
-                "zoomEaseOut": ["type": "number", "minimum": 0.05, "maximum": 1.4, "description": "Seconds to zoom out, from 0.05 to 1.4."],
-                "zoomChainGap": ["type": "number", "minimum": 0, "maximum": ProjectSettings.maximumZoomChainGap, "description": "Clicks closer than this many seconds (from 0 to \(ProjectSettings.maximumZoomChainGap)) pan within one zoom instead of zooming out."],
+                "zoomScale": ["type": "number", "minimum": 1.1, "maximum": 3, "description": "Magnification for automatic and new manual zooms, from 1.1 to 3."],
+                "zoomHold": ["type": "number", "minimum": 0.2, "maximum": 3, "description": "Hold at full zoom for 0.2 to 3 seconds, within the shot or until the next focus. Preserves typing holds and manual cues."],
+                "zoomEaseIn": ["type": "number", "minimum": 0.05, "maximum": 1, "description": "Entry duration from 0.05 to 1 second. Preserves the hold by extending automatic cues within the shot."],
+                "zoomEaseOut": ["type": "number", "minimum": 0.05, "maximum": 1.4, "description": "Exit duration from 0.05 to 1.4 seconds. Preserves the hold where the shot permits."],
+                "zoomChainGap": ["type": "number", "minimum": 0, "maximum": ProjectSettings.maximumZoomChainGap, "description": "Clicks separated by 0 to \(ProjectSettings.maximumZoomChainGap) seconds can pan within one zoom. Set the maximum gap here."],
                 "autoZoomEnabled": ["type": "boolean"],
             ],
         ]
@@ -1812,17 +1828,8 @@ struct SetZoomStyleTool: AIAssistantTool {
         // One write for every key, so a parallel edit never lands between halves.
         let (count, settings) = try await AIToolSupport.edit(context, projectID: project.id) { project -> (Int, ProjectSettings) in
             try sharedUpdate?.apply(&project.settings)
-            if let hold = values["zoomHold"] {
-                let delta = hold - project.settings.zoomHold
-                project.settings.zoomHold = hold
-                TimelineMath.adjustAutomaticClickHold(in: &project, by: delta)
-            }
-            if let easeIn = values["zoomEaseIn"] { project.settings.zoomEaseIn = easeIn }
-            if let easeOut = values["zoomEaseOut"] {
-                let delta = easeOut - project.settings.zoomEaseOut
-                project.settings.zoomEaseOut = easeOut
-                TimelineMath.adjustAutomaticHold(in: &project.zoomSegments, by: delta, duration: project.duration)
-            }
+            TimelineMath.setAutomaticZoomTiming(in: &project, easeIn: values["zoomEaseIn"],
+                                               hold: values["zoomHold"], easeOut: values["zoomEaseOut"])
             var regenerate = false
             if let gap = values["zoomChainGap"] {
                 project.settings.zoomChainGap = gap
@@ -2013,7 +2020,7 @@ public struct ExportProjectTool: AIAssistantTool {
     public let summary: String
 
     init() {
-        self.init(name: "export_project", summary: "Render the open project with its look, zooms, captions and audio to an MP4. Default location: export-<timestamp>.mp4 in the assets folder; an optional path may name a file (.mp4) or a folder. An existing file is only replaced with overwrite: true, and the project's own recording and media are never written. Optional width and frame_rate apply to this export only.")
+        self.init(name: "export_project", summary: "Render the open project with its look, zooms and audio to an MP4. Default location: export-<timestamp>.mp4 in the assets folder; an optional path may name a file (.mp4) or a folder. An existing file is only replaced with overwrite: true, and the project's own recording and media are never written. Optional width and frame_rate apply to this export only.")
     }
 
     init(name: String, summary: String) {
@@ -2048,7 +2055,9 @@ public struct ExportProjectTool: AIAssistantTool {
         if let width { project.settings.exportWidth = width }
         if let frameRate { project.settings.frameRate = frameRate }
         let rendering = AIToolSupport.renderProgress(context.tr("Exporting…"), context: context, progress: progress)
-        let result = try await ProjectVideoRenderer.export(project: project, to: output, progress: rendering)
+        let result = try await EntitledExport.run(authorizer: context.exportAuthorization, projectID: project.id.uuidString, outputURL: output) { commit in
+            try await ProjectVideoRenderer.export(project: project, to: output, progress: rendering, beforePublish: commit)
+        }
         let text = context.format("Exported %@ (%@ s, %lld × %lld)", output.lastPathComponent, AIToolSupport.seconds(result.duration), result.width, result.height)
         let data = AIToolSupport.merged(
             AIToolSupport.videoData(output, duration: result.duration, width: result.width, height: result.height),
@@ -2107,7 +2116,7 @@ public struct ExportProjectTool: AIAssistantTool {
             }
             let settings = project?.settings
             let audio = settings?.productDemoAudio
-            let projectFiles = [source, settings?.backgroundImagePath, audio?.backgroundMusicPath, audio?.clickSoundPath, audio?.zoomTransitionSoundPath]
+            let projectFiles = ([source, settings?.backgroundImagePath, audio?.backgroundMusicPath, audio?.clickSoundPath, audio?.zoomTransitionSoundPath] + (audio?.voiceovers ?? []).map { Optional($0.filePath) })
                 .compactMap(resolved)
             protectedFiles = (projectFiles + extraFiles).map(AIToolPaths.canonicalPath)
             libraryRoot = context.projectsDirectory

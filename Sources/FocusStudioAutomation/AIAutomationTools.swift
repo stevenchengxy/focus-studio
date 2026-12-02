@@ -10,7 +10,7 @@ import Foundation
 /// A library project in full, read without opening it in the editor.
 public struct GetProjectTool: AIAssistantTool {
     public let name = "get_project"
-    public let summary = "Describe one library project without opening it: title, duration, source size, look, zoom style, audio and export settings, available zoom motion presets and the zooms with their ids and individual preset (the first 70 in time order, with zoom_count), the chapters (the first 50, with chapter_count; long text is shortened with …), and the recorded clicks and typing moments (at most 200 of each, spread evenly over the recording, with their totals; times in seconds; positions 0–1 from the top-left corner)."
+    public let summary = "Describe one project without opening it: look, audio, source size, up to 70 zooms and 50 chapters, sampled clicks/typing, and region_effects with stable IDs, source-normalized rectangles and source/output ranges (null output range means trimmed away). Includes available presets and total counts. Times are seconds; coordinates start at top-left."
 
     public init() {}
 
@@ -30,8 +30,8 @@ public struct GetProjectTool: AIAssistantTool {
     ) async throws -> AIToolResult {
         let app = try AIToolSupport.requireApp(context)
         let requested = try await Self.projectID(AIToolArguments(raw), context: context, app: app)
-        let (found, openID, tracks, library) = await MainActor.run {
-            (app.project(id: requested), app.openProjectID, app.bundledMusicTracks, app.libraryDirectory)
+        let (found, openID, tracks, library, selectedZoomID) = await MainActor.run {
+            (app.project(id: requested), app.openProjectID, app.bundledMusicTracks, app.libraryDirectory, app.selectedEditorZoomID)
         }
         guard let project = found else {
             throw AIToolError.invalidArgument("No project has the id \(requested.uuidString). Call list_projects for the current ids.")
@@ -40,9 +40,14 @@ public struct GetProjectTool: AIAssistantTool {
         let assets = AIProjectReport.assetsDirectory(for: project, libraryRoot: context.projectsDirectory ?? library)
         let title = AIProjectSummary(project: project).displayTitle
         var lines = ["Project \"\(title)\" (id \(project.id.uuidString), \(isOpen ? "open in the editor" : "not open in the editor"))"]
-        lines.append(AIProjectReport.summary(of: project, assetsDirectory: assets ?? context.assetsDirectory))
-        lines.append("Recorded input: \(project.clickEvents.count) clicks, \((project.typingActivity ?? []).count) typing moments. The structured result lists up to 200 of each, sampled evenly, and the first 70 zooms with their ids and motion presets.")
-        let data = AIProjectReport.data(of: project, isOpen: isOpen, assetsDirectory: assets, musicTracks: tracks)
+        // The structured response already lists the cues. Avoid repeating long
+        // cue lists in prose so projects retain the full structured row budget.
+        lines.append(AIProjectReport.summary(of: project, assetsDirectory: assets ?? context.assetsDirectory,
+                                             includeZoomDetails: project.zoomSegments.count <= AIProjectReport.maximumListedZooms))
+        let data = AIProjectReport.data(of: project, isOpen: isOpen, assetsDirectory: assets, musicTracks: tracks,
+                                        selectedZoomID: selectedZoomID)
+        if let id = data["selected_zoom_id"]?.stringValue { lines.append("Selected zoom: \(id)") }
+        lines.append("Structured detail includes the selected zoom, the first 70 zooms, and up to 200 sampled clicks and typing moments each.")
         return AIToolResult(text: lines.joined(separator: "\n"), data: data)
     }
 
@@ -67,7 +72,7 @@ public struct GetProjectTool: AIAssistantTool {
 /// open project, the library size, permissions and the bundled music.
 public struct GetStatusTool: AIAssistantTool {
     public let name = "get_status"
-    public let summary = "Report Focus Studio's state: version, whether it is counting down or recording (for how long, whether the person paused it, and when it stops by itself), which project is open in the editor, how many projects the library has, which permissions are granted (Screen Recording, Accessibility, Input Monitoring) and the bundled music tracks."
+    public let summary = "Report Focus Studio's state: version, whether it is counting down or recording (for how long, whether the person paused it, and when it stops by itself), which project is open in the editor, how many projects the library has, which permissions are granted (Screen Recording, Accessibility, Input Monitoring) and the bundled music tracks and background image IDs."
 
     public init() {}
 
@@ -111,6 +116,11 @@ public struct GetStatusTool: AIAssistantTool {
             lines.append("Bundled music: " + tracks.map { "\($0.title) (\($0.id))" }.joined(separator: ", "))
         }
 
+        let backgrounds = BackgroundCatalog.bundled?.assets ?? []
+        if !backgrounds.isEmpty {
+            lines.append("Bundled background IDs: " + backgrounds.map(\.id).joined(separator: ", "))
+        }
+
         var failure = AIJSONValue.null
         if case let .failed(message) = phase { failure = AIJSONValue(message) }
         let data: AIJSONValue = [
@@ -138,6 +148,7 @@ public struct GetStatusTool: AIAssistantTool {
                 "accessibility": AIJSONValue(permissions.accessibility),
                 "input_monitoring": AIJSONValue(permissions.inputMonitoring),
             ],
+            "background_images": .array(backgrounds.map { ["id": AIJSONValue($0.id), "title": AIJSONValue($0.title)] }),
             "music_tracks": .array(tracks.map { track in
                 [
                     "id": AIJSONValue(track.id),

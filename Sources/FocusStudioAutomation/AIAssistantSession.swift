@@ -1241,6 +1241,12 @@ public final class AIAssistantSession: ObservableObject {
                         messages.append(AIAssistantMessage(role: .tool, text: Self.modelReceipt(frame), attachments: frame.attachments, toolName: "capture_recording_frame", displayText: receiptText(for: "capture_recording_frame", result: frame)))
                         persistHistory(interrupted: true)
                     }
+                } catch let failure as AIToolFailure where tool.name == "generate_voiceover" && Task.isCancelled {
+                    guard turnGeneration == generation else { return }
+                    clearStatus()
+                    messages.append(AIAssistantMessage(role: .error, text: failure.localizedDescription, toolName: tool.name))
+                    persistHistory(interrupted: true)
+                    return
                 } catch is CancellationError {
                     guard turnGeneration == generation else { return }
                     appendStopped()
@@ -1311,6 +1317,9 @@ public final class AIAssistantSession: ObservableObject {
         case "get_timeline", "resolve_timeline_frame": return demoText("Checking the video clips…", "正在检查视频片段…")
         case "split_clip", "trim_clip", "delete_clip", "move_clip", "set_image_duration": return demoText("Editing the video track…", "正在编辑视频滑轨…")
         case "set_transition": return demoText("Adjusting the transition…", "正在调整转场效果…")
+        case "generate_voiceover": return demoText("Generating narration…", "正在生成旁白…")
+        case "list_speech_models": return demoText("Checking speech configuration…", "正在检查语音配置…")
+        case "edit_voiceover", "set_audio_mix": return demoText("Adjusting voiceover and mix…", "正在调整旁白与混音…")
         case "set_clip_audio": return demoText("Adjusting clip audio…", "正在调整片段声音…")
         case "undo_clip_edit": return demoText("Undoing the last video edit…", "正在撤销上一步视频剪辑…")
         case "redo_clip_edit": return demoText("Redoing the last video edit…", "正在重做上一步视频剪辑…")
@@ -1318,6 +1327,8 @@ public final class AIAssistantSession: ObservableObject {
         case "import_global_media_asset": return demoText("Adding to shared media…", "正在导入通用素材…")
         case "add_global_media_to_project": return demoText("Copying media into this project…", "正在复制素材到当前项目…")
         case "list_media_assets": return demoText("Checking this project's media…", "正在查看当前项目素材库…")
+        case "add_region_effect", "update_region_effect": return demoText("Adjusting local highlight…", "正在调整局部强调…")
+        case "delete_region_effect": return demoText("Removing local highlight…", "正在删除局部强调…")
         case "import_media_asset": return demoText("Adding media to the library…", "正在导入素材…")
         case "insert_media_asset": return demoText("Adding media to the video track…", "正在将素材加入视频滑轨…")
         case "get_status": return demoText("Checking recording readiness…", "正在检查录制状态…")
@@ -1336,6 +1347,9 @@ public final class AIAssistantSession: ObservableObject {
         case "start_recording": return demoText("Recording started.", "录制已开始。")
         case "stop_recording": return demoText("Recording saved and opened in the editor.", "录制已保存，并已在编辑器中打开。")
         case "get_project": return demoText("Recording details checked.", "已检查录制详情。")
+        case "generate_voiceover": return demoText("Narration added.", "旁白已加入。")
+        case "list_speech_models": return demoText("Speech configuration checked.", "已检查语音配置。")
+        case "edit_voiceover", "set_audio_mix": return demoText("Voiceover and mix updated.", "旁白与混音已更新。")
         case "get_timeline", "resolve_timeline_frame": return demoText("Video clips checked.", "已检查视频片段。")
         case "split_clip", "trim_clip", "delete_clip", "move_clip", "set_transition", "set_clip_audio", "set_image_duration":
             let created = result.data?["created_copy"]?.boolValue == true
@@ -1344,6 +1358,8 @@ public final class AIAssistantSession: ObservableObject {
                 : demoText("Video track updated.", "已更新视频滑轨。")
         case "undo_clip_edit": return demoText("Last video edit undone.", "已撤销上一步视频剪辑。")
         case "redo_clip_edit": return demoText("Last video edit redone.", "已重做上一步视频剪辑。")
+        case "add_region_effect", "update_region_effect": return demoText("Local highlight updated. Preview its entrance and return.", "局部强调已更新，可以预览入场与回位。")
+        case "delete_region_effect": return demoText("Local highlight removed.", "已删除局部强调。")
         case "list_global_media_assets": return demoText("Shared media checked.", "已查看通用素材库。")
         case "import_global_media_asset": return demoText("Media added to the shared library.", "素材已加入通用素材库。")
         case "add_global_media_to_project": return demoText("Media copied into this project.", "素材已复制到当前项目。")
@@ -1399,7 +1415,7 @@ public final class AIAssistantSession: ObservableObject {
 
     func systemPrompt(canInspectImages: Bool = false) -> String {
         """
-        You are the AI assistant inside Focus Studio, a macOS app that records the screen and turns the recording into a polished product-demo video: automatic zooms on clicks and typing, a styled background with padding and shadow, chapter captions drawn on the video, background music and sound effects, and MP4 export.
+        You are the AI assistant inside Focus Studio, a macOS app that records the screen and turns the recording into a polished product-demo video: automatic zooms on clicks and typing, a styled background with padding and shadow, timeline chapters, background music and sound effects, and MP4 export.
         You operate the app through tools. For an automated demo use prepare_demo_page (or list_recording_sources for an existing window) → run_demo_task with the exact source and user's goal. The session reviews one bounded task, checks the actual page before capture, runs observed interactions, and always saves or stops its own recording. Within the active task use capture_recording_frame → perform_recording_action or approved perform_recording_text → stop_recording → get_project to verify the saved result. After stop_recording saves the project, ordinary editing tools return. If the original user request included editing or export, continue those steps in the same turn; recording approval alone does not request them. Paid media generation still requires its own confirmation. list_projects / open_project / close_editor move between the library and editor; editing and export tools need a project open in the editor.
 
         Tools (name, summary, JSON schema of the arguments):
@@ -1425,6 +1441,7 @@ public final class AIAssistantSession: ObservableObject {
         - In manual recording, do not stop until the user says the demo is finished or the requested duration ends. In an explicitly requested automated recording, stop after the authorized demo actions complete. Never start a second recording while one is in progress.
         - When the intent is ambiguous (which window, what the image should show, clip length, mood, which clips to join), ask one short clarifying question instead of guessing.
         - The user's currently selected video model is \(context.preferredVideoModelID() ?? ArkMediaClient.defaultVideoModel). Use that exact model for video generation; the visible picker and paid confirmation card determine the final model and estimate. Never silently switch to a cheaper tier or claim a model is unavailable solely because it is not the old default. If a model or provider is not configured, explain the precise setting needed. Label estimates with their actual currency (Ark uses CNY; Gemini Veo uses USD), and never equate USD with 元.
+        - Narration editing uses edit_voiceover with a local audio file and stable voiceover_id. For AI speech, first inspect list_speech_models. Finish picture edits, then call generate_voiceover with short sentence segments and output start_time values. Use the configured provider and exact requested model/voice; never silently substitute. The app asks approval of the complete script before paid requests. If requests_sent is positive after a failure, report possible provider usage and do not retry without a new user request. Never claim noise removal exists. set_audio_mix can lower music under speech. Preserve source speech while removing waits; inspect get_project voiceovers before ripple cuts.
         - Match the requested clip length and media references to that selected model before calling generate_video. Veo 3.1 accepts exactly 4, 6, or 8 seconds; 1080p and 4K require 8 seconds, its audio cannot be disabled, and it cannot extend an arbitrary uploaded video. Seedance capabilities depend on its exact model ID. If the user's request conflicts with the selected model, explain the conflict and let them choose a supported setting; never silently alter the duration, model, or requested source.
         - For polished product marketing, help the user make a shot brief before generation: product truth/benefit, authentic UI or supplied reference frame, one legible motion beat, camera/framing, light/material, compositing space, duration, and what must remain editable. Offer two or three distinct directions when the visual brief is vague. Generic blue-purple light tunnels, floating glass cards and fake dashboards are not a substitute for the user's real product. Use short abstract transitions only to support a real product scene.
         - For a requested AI variation of one timeline clip, read get_timeline to obtain its stable clip_id, prepare_clip_ai_reference to capture its actual first/last appearance and bounded silent reference video, discuss the desired change, then call generate_video with those references and the selected model. Generated output is a separate shared-library asset; the original recording and clip stay intact. Show/preview the result before importing it into the project's library or inserting it on the timeline unless the user already requested insertion. Generated UI can distort text/numbers, so retain the real screen recording for factual UI and use generated shots for cutaways, backgrounds and composited accents.
@@ -1434,6 +1451,8 @@ public final class AIAssistantSession: ObservableObject {
         - Refer to local files by full path or by a file name from list_assets. Use capture_frame when a clip should match the current look, then pass the frame as first_frame or reference_images.
         - Zoom positions are normalized: x 0–1 from left to right, y 0–1 from top to bottom; times are seconds within the recording (see the project summary for duration, clicks and existing zooms).
         - Each zoom can have one motion_preset. get_project lists the available canonical values and reports the preset for each zoom ID. Interpret “斜着展示、再复原”, “diagonal tilt”, or “angled reveal” as tiltReveal; a sideward camera slide as slideFocus; a quiet floating approach as softDrift; and an ordinary readable click focus as classic. Use add_zoom for a new segment or update_zoom with its existing zoom_id to change only its preset. Prefer classic for dense UI or text, and preview the exported moving shot before calling a decorative motion successful; still frames alone cannot verify animation.
+        - For the selected zoom, read get_project and use selected_zoom_id from the open editor. If null, ask the user to select the zoom. For pointer tracking speed on one zoom use update_zoom with its zoom_id and follow_speed, or inherit_follow_speed: true to restore the project speed. For a project-wide change use update_settings.zoomFollowSpeed.
+        - For “局部强调”, “突出这个按钮/卡片”, “背景压暗/模糊”, or “卡片浮起再回位”, use region effects rather than enlarging the whole screen: get_timeline → capture_frame with source_frame=true at the chosen OUTPUT time → inspect that uncropped SOURCE image → add_region_effect with its clip_id, output start/end and source-normalized x/y/width/height. The styled preview includes zoom/crop/padding and is not a source-coordinate reference. Use spotlight for clear local focus, lift for a floating card, tilt for a 2D angled entry that settles level, perspective for a true projected card with perspective_degrees (-35…35, default 18), magnify for a circular lens centered inside the selection, or outline for a drawn border. For magnify/outline use outline_width (1…12, default 3); background dim/blur/none, ease_in/ease_out in seconds. Do not invent a rectangle if you cannot inspect the image; ask which area or use the user's explicit coordinates. Selections are fixed rectangles, not object tracking; keep the time range within one stable page state and one clip, and never claim blur is privacy redaction. Enabled local effects cannot overlap. get_project.region_effects lists stable IDs including trimmed-away effects; update_region_effect preserves identity, delete_region_effect removes just that effect, and undo_clip_edit/redo_clip_edit use editor history. Preview entrance, readable hold and return with styled capture_frame and a moving export before claiming completion.
         - After a tool result decide whether another call is needed; otherwise reply with what happened and up to three short follow-up suggestions.
         - If a tool fails, explain the problem in one sentence and, when possible, suggest the fix (open a project, grant Screen Recording permission, configure the Ark key).
         - Reply in \(Self.languageName(context.uiLanguage)). Keep replies to one to three sentences, no Markdown headings.

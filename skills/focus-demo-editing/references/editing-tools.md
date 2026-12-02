@@ -119,7 +119,7 @@ For example, after looking up the segment's real ID:
 }
 ```
 
-This changes that segment while keeping its ID. The result becomes a manual camera edit, so later automatic
+This timing change keeps the segment's ID. The result becomes a manual camera edit, so later automatic
 zoom regeneration should not be used to overwrite it. The interval must stay inside the project and be at least 0.2 s; out-of-range values are rejected.
 For a request like “斜着展示，再复原”, choose `tiltReveal` on the intended zoom ID. Use `add_zoom` with the same `motion_preset` only when there is no existing zoom. Preview motion across the full segment in an exported draft; still frames alone do not confirm the animation.
 Extending `end` does not add video duration; to show a result longer, retain enough source footage in the cut.
@@ -135,10 +135,22 @@ to all shots, so preview the other zooms too. Use this only when fixed framing i
 setting unchanged. If the user requests cursor following again, restore the previously recorded value.
 This changes camera framing only; the recorded cursor and click metadata stay available.
 
+When the camera catches up too quickly, read `get_project.look.zoomFollowSpeed` and lower it with
+`update_settings` (0.25–2×). For example, try 0.5× for a slow walkthrough. Keep the follow strength
+and zoom timings as set. Judge the result in motion across a pointer move and a change of direction.
+If the request names a single zoom, send `follow_speed` to `update_zoom` with that zoom's ID.
+For “the selected zoom”, read `get_status.open_project_id` and then `get_project.selected_zoom_id`; if null, ask the user to select a zoom.
+To restore the project speed, send `inherit_follow_speed: true` on its own with the ID. Each entry in
+`get_project.zooms` reports its effective `follow_speed` and `inherits_follow_speed`.
+
+For a larger recorded pointer, set `cursorScale` with `update_settings` (0.5–8×, default 1.35×).
+Read the current value in `get_project.look.cursorScale` and check the result with `capture_frame`.
+This control sizes the editable pointer overlay. A pointer embedded in source footage is part of the image.
+
 ## Preview, export, report
 
 Use `capture_frame` with the edited `project_id` and a `time` near each cut and zoom/result. Its rendered image
-includes the camera, cursor, background and captions. Review the images; an empty tool error is not a preview.
+includes the camera, cursor, background and visual effects. Review the images; an empty tool error is not a preview.
 For a motion draft, use `export_project` with `width: 1280`, `frame_rate: 30` and a distinct preview path.
 Export the final version with the requested width/fps. Read the actual returned path and resolve `wait_for_job`
 until complete. Avoid overwriting an existing output unless it belongs to this task or the user requested it.

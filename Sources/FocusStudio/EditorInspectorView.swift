@@ -3,12 +3,12 @@ import FocusStudioAutomation
 import FocusStudioCore
 import ImageIO
 import SwiftUI
-import UniformTypeIdentifiers
 
 enum EditorTool: String, CaseIterable, Identifiable {
     case video
     case zoom
-    case captions
+    case focus
+    case chapters
     case design
     case cursor
     case audio
@@ -16,12 +16,13 @@ enum EditorTool: String, CaseIterable, Identifiable {
     case export
 
     var id: String { rawValue }
-    var title: String { rawValue.capitalized }
+    var title: String { self == .focus ? "Local emphasis" : rawValue.capitalized }
     var icon: String {
         switch self {
         case .video: return "film.stack"
         case .zoom: return "plus.magnifyingglass"
-        case .captions: return "captions.bubble"
+        case .focus: return "viewfinder"
+        case .chapters: return "bookmark"
         case .design: return "paintpalette"
         case .cursor: return "cursorarrow"
         case .audio: return "waveform"
@@ -65,11 +66,14 @@ extension ZoomMotionPreset {
 struct EditorInspectorView: View {
     @EnvironmentObject private var model: StudioModel
     @Environment(\.textCompletion) private var textCompletion
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var project: RecordingProject
     @Binding var selectedZoomID: UUID?
     @Binding var selectedChapterID: UUID?
     @Binding var selectedClipID: UUID?
+    @Binding var selectedRegionEffectID: UUID?
     @Binding var currentTime: Double
+    let playbackClock: EditorPlaybackClock
     let tool: EditorTool
     let isVideoEditing: Bool
     let canUndoVideoEdit: Bool
@@ -83,8 +87,10 @@ struct EditorInspectorView: View {
     let onImportSharedMedia: (UUID) -> Void
     let onSaveMediaToShared: (UUID) -> Void
     let isImportingMedia: Bool
+    let onSelectRegion: (UUID?) -> Void
+    let onPausePlayback: () -> Void
     @State private var isGeneratingChapters = false
-    @State private var captionsMessage: String?
+    @State private var chapterError: String?
     @State private var trimStartDraft = 0.0
     @State private var trimEndDraft = 0.0
     @State private var transitionDurationDraft = 0.5
@@ -98,8 +104,7 @@ struct EditorInspectorView: View {
     @State private var isClipSoundExpanded = false
     @State private var isTransitionDetailExpanded = false
     private let systemWallpapers = SystemWallpaperCatalog.installed
-    private let bundledBackgrounds = (try? BackgroundCatalog.loadBundled())?.assets ?? []
-    private let bundledBackgroundCatalog = try? BackgroundCatalog.loadBundled()
+    @State private var showsAllBackgrounds = false
 
     private var selectedZoomIndex: Int? {
         guard let selectedZoomID else { return nil }
@@ -116,7 +121,7 @@ struct EditorInspectorView: View {
         VStack(alignment: .leading, spacing: 8) {
             Label("No automatic zoom cues", systemImage: "exclamationmark.triangle.fill")
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(StudioTheme.yellow)
+                .foregroundStyle(StudioTheme.warning)
             Text("No clicks or typing were captured inside the visible video. Browser automation may not send system mouse events. For manual recording, check Accessibility and Input Monitoring.")
                 .font(.system(size: 10))
                 .foregroundStyle(StudioTheme.secondaryText)
@@ -161,8 +166,12 @@ struct EditorInspectorView: View {
                         .accessibilityIdentifier("editor.selectedZoom")
                     }
                     zoomInspector
-                case .captions:
-                    captionsInspector
+                case .focus:
+                    EditorRegionEffectInspector(project: $project, selectedID: $selectedRegionEffectID,
+                                                currentTime: $currentTime, onSelectRegion: onSelectRegion)
+                        .disabled(isVideoEditing)
+                case .chapters:
+                    chaptersInspector
                 case .design:
                     designInspector
                 case .cursor:
@@ -224,12 +233,13 @@ struct EditorInspectorView: View {
                 }
                 .disabled(zoom.wrappedValue.isInstant)
                 .accessibilityIdentifier("editor.zoomMotionPreset")
-                Text(LocalizedStringKey(zoom.wrappedValue.isInstant
-                    ? "Turn off Instant animation to use a camera move."
-                    : zoom.wrappedValue.motionPreset.displayDescription))
-                    .font(.system(size: 10))
-                    .foregroundStyle(StudioTheme.secondaryText)
-                    .fixedSize(horizontal: false, vertical: true)
+                .help(LocalizedStringKey(zoom.wrappedValue.motionPreset.displayDescription))
+                if zoom.wrappedValue.isInstant {
+                    Text("Turn off Instant animation to use a camera move.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(StudioTheme.secondaryText)
+                }
+                segmentFollowSpeedControl(selected)
             }
             InspectorSection("Scale") {
                 LabeledSlider(value: zoom.scale, range: 1.1...3, suffix: "×", decimals: 2)
@@ -240,7 +250,9 @@ struct EditorInspectorView: View {
                 NumberField(title: "Total duration", value: segmentTimingBinding(zoom, value: \.duration, edit: ZoomTimingEdit.duration), range: 0...max(0, project.duration), suffix: "s")
                 NumberField(title: "Hold at full zoom", value: segmentTimingBinding(zoom, value: \.hold, edit: ZoomTimingEdit.hold), range: 0...max(0, project.duration), suffix: "s")
                 NumberField(title: "Zoom in ends", value: segmentTimingBinding(zoom, value: \.fullZoomStart, edit: ZoomTimingEdit.fullZoomAt), range: 0...max(0, project.duration), suffix: "s")
+                    .help("Timeline position. Moving this boundary keeps the clip's start and end fixed.")
                 NumberField(title: "Zoom out starts", value: segmentTimingBinding(zoom, value: \.zoomOutStart, edit: ZoomTimingEdit.zoomOutAt), range: 0...max(0, project.duration), suffix: "s")
+                    .help("Timeline position. Moving this boundary keeps the clip's start and end fixed.")
                 Toggle("Instant animation", isOn: zoom.isInstant)
                     .font(.system(size: 11))
                 Toggle("Enabled", isOn: zoom.isEnabled)
@@ -269,7 +281,7 @@ struct EditorInspectorView: View {
                 )
                 HStack(spacing: 8) {
                     transitionPreset("Fast", incoming: 0.18, outgoing: 0.22, zoom: zoom)
-                    transitionPreset("Natural", incoming: 0.36, outgoing: 0.52, zoom: zoom)
+                    transitionPreset("Natural", incoming: ProjectSettings.defaultZoomEaseIn, outgoing: ProjectSettings.defaultZoomEaseOut, zoom: zoom)
                     transitionPreset("Gentle", incoming: 0.8, outgoing: 1.0, zoom: zoom)
                 }
                 .controlSize(.small)
@@ -278,7 +290,8 @@ struct EditorInspectorView: View {
                     .font(.system(size: 9, design: .monospaced))
                     .foregroundStyle(StudioTheme.secondaryText)
                 Button("Use project speeds") {
-                    zoom.wrappedValue = ZoomTiming.applying(.resetTransitions, to: zoom.wrappedValue, projectDuration: project.duration, settings: project.settings)
+                    zoom.wrappedValue = ZoomTiming.applying(.resetTransitions, to: zoom.wrappedValue,
+                        projectDuration: TimelineMath.zoomTimingLimit(for: zoom.wrappedValue, in: project), settings: project.settings)
                 }
                 .font(.system(size: 10))
             }
@@ -324,31 +337,193 @@ struct EditorInspectorView: View {
         Binding(
             get: { ZoomTiming.resolve(zoom.wrappedValue, settings: project.settings)[keyPath: value] },
             set: { requested in
-                zoom.wrappedValue = ZoomTiming.applying(edit(requested), to: zoom.wrappedValue, projectDuration: project.duration, settings: project.settings)
+                let operation = edit(requested)
+                let limit: Double
+                switch operation {
+                case .easeIn, .easeOut, .pacing:
+                    limit = TimelineMath.zoomTimingLimit(for: zoom.wrappedValue, in: project)
+                default:
+                    limit = project.duration
+                }
+                zoom.wrappedValue = ZoomTiming.applying(operation, to: zoom.wrappedValue, projectDuration: limit, settings: project.settings)
             }
         )
     }
 
     private func transitionPreset(_ title: String, incoming: Double, outgoing: Double, zoom: Binding<ZoomSegment>) -> some View {
         Button(LocalizedStringKey(title)) {
-            var segment = zoom.wrappedValue
-            segment = ZoomTiming.applying(.easeIn(incoming), to: segment, projectDuration: project.duration, settings: project.settings)
-            segment = ZoomTiming.applying(.easeOut(outgoing), to: segment, projectDuration: project.duration, settings: project.settings)
-            zoom.wrappedValue = segment
+            zoom.wrappedValue = ZoomTiming.applying(.pacing(easeIn: incoming, hold: nil, easeOut: outgoing),
+                to: zoom.wrappedValue, projectDuration: TimelineMath.zoomTimingLimit(for: zoom.wrappedValue, in: project), settings: project.settings)
         }
+    }
+
+    private func backgroundDisplayName(_ path: String) -> String {
+        if let catalog = BackgroundCatalog.bundled,
+           let asset = catalog.assets.first(where: { catalog.fileURL(for: $0).path == path }) {
+            return L10n.tr(asset.title)
+        }
+        return URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
     }
 
     private var designInspector: some View {
         Group {
-            InspectorSection("Canvas") {
-                Picker("Aspect ratio", selection: $project.settings.aspectRatio) {
-                    ForEach(CanvasAspectRatio.allCases, id: \.self) { ratio in
-                        Text(LocalizedStringKey(ratio.title)).tag(ratio)
+            InspectorSection("Background") {
+                Picker("Background", selection: $project.settings.backgroundStyle) {
+                    Text("None").tag(BackgroundStyle.none)
+                    Text("Solid").tag(BackgroundStyle.solid)
+                    Text("Gradient").tag(BackgroundStyle.gradient)
+                    Text("Image").tag(BackgroundStyle.image)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .accessibilityIdentifier("design.backgroundStyle")
+                .help("No background uses the source aspect ratio without padding, corners or shadow.")
+                if project.settings.backgroundStyle == .gradient {
+                    LazyVGrid(
+                        columns: Array(repeating: GridItem(.flexible(), spacing: 7), count: 4),
+                        spacing: 8
+                    ) {
+                        ForEach(BackgroundPreset.allCases) { preset in
+                            Button {
+                                project.settings.backgroundStyle = .gradient
+                                project.settings.backgroundColor = preset.primaryHex
+                                project.settings.secondaryBackgroundColor = preset.secondaryHex
+                            } label: {
+                                BackgroundPresetSwatch(
+                                    preset: preset,
+                                    isSelected: project.settings.backgroundStyle == .gradient
+                                        && preset.matches(
+                                            primary: project.settings.backgroundColor,
+                                            secondary: project.settings.secondaryBackgroundColor
+                                        )
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .help(preset.title)
+                            .accessibilityLabel("\(preset.title) background")
+                        }
                     }
                 }
-                LabeledSlider(value: $project.settings.padding, range: 0...160, label: "Padding", suffix: "px", decimals: 0)
-                LabeledSlider(value: $project.settings.cornerRadius, range: 0...52, label: "Corners", suffix: "px", decimals: 0)
-                LabeledSlider(value: $project.settings.shadow, range: 0...0.8, label: "Shadow", suffix: "%", multiplier: 100, decimals: 0)
+                if project.settings.backgroundStyle == .image {
+                    if let catalog = BackgroundCatalog.bundled, !catalog.assets.isEmpty {
+                        Text("FOCUS STUDIO BACKGROUNDS")
+                            .font(.system(size: 8, weight: .bold))
+                            .tracking(0.55)
+                            .foregroundStyle(StudioTheme.secondaryText)
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
+                            ForEach(catalog.assets.prefix(showsAllBackgrounds ? catalog.assets.count : 6)) { asset in
+                                let url = catalog.fileURL(for: asset)
+                                Button {
+                                    project.settings.backgroundImagePath = url.path
+                                } label: {
+                                    WallpaperSwatch(url: url, isSelected: project.settings.backgroundImagePath == url.path)
+                                }
+                                .buttonStyle(.plain)
+                                .help(Text(verbatim: L10n.tr(asset.title)))
+                                .accessibilityLabel(Text(verbatim: L10n.tr(asset.title)))
+                            }
+                        }
+                        if catalog.assets.count > 6 {
+                            Button {
+                                showsAllBackgrounds.toggle()
+                            } label: {
+                                Label(showsAllBackgrounds ? LocalizedStringKey("Show fewer backgrounds") : LocalizedStringKey("Show all backgrounds"),
+                                      systemImage: showsAllBackgrounds ? "chevron.up" : "chevron.down")
+                            }
+                            .font(.caption)
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    if systemWallpapers.isEmpty {
+                        Text("No readable macOS wallpapers were found on this Mac.")
+                            .font(.system(size: 9))
+                            .foregroundStyle(StudioTheme.secondaryText)
+                    } else {
+                        Text("MACOS WALLPAPERS")
+                            .font(.system(size: 8, weight: .bold))
+                            .tracking(0.55)
+                            .foregroundStyle(StudioTheme.secondaryText)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(spacing: 8) {
+                                ForEach(Array(systemWallpapers.prefix(16))) { wallpaper in
+                                    Button {
+                                        project.settings.backgroundStyle = .image
+                                        project.settings.backgroundImagePath = wallpaper.path
+                                    } label: {
+                                        WallpaperSwatch(
+                                            url: wallpaper.url,
+                                            isSelected: project.settings.backgroundImagePath == wallpaper.path
+                                        )
+                                        .frame(width: 82)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(wallpaper.displayName)
+                                }
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Button("Import image…") {
+                            Task {
+                                if let path = await model.importBackgroundImage(for: project) {
+                                    project.settings.backgroundStyle = .image
+                                    project.settings.backgroundImagePath = path
+                                }
+                            }
+                        }
+                        if project.settings.backgroundImagePath != nil {
+                            Button {
+                                project.settings.backgroundImagePath = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                            }
+                            .help("Remove background image")
+                        }
+                    }
+                    .font(.system(size: 9, weight: .medium))
+
+                    if let path = project.settings.backgroundImagePath {
+                        Text(verbatim: backgroundDisplayName(path))
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(StudioTheme.secondaryText)
+                            .lineLimit(1)
+                        LabeledSlider(
+                            value: backgroundBlurBinding,
+                            range: 0...60,
+                            label: "Blur",
+                            suffix: "px",
+                            decimals: 0
+                        )
+                        LabeledSlider(
+                            value: backgroundBrightnessBinding,
+                            range: -0.5...0.35,
+                            label: "Brightness",
+                            suffix: "%",
+                            multiplier: 100,
+                            decimals: 0
+                        )
+                    }
+                } else if project.settings.hasDecorativeBackground {
+                    ColorPicker("Primary", selection: hexColorBinding($project.settings.backgroundColor))
+                        .font(.system(size: 11))
+                    if project.settings.backgroundStyle == .gradient {
+                        ColorPicker("Secondary", selection: hexColorBinding($project.settings.secondaryBackgroundColor))
+                            .font(.system(size: 11))
+                    }
+                }
+            }
+            if project.settings.hasDecorativeBackground {
+                InspectorSection("Canvas") {
+                    Picker("Aspect ratio", selection: $project.settings.aspectRatio) {
+                        ForEach(CanvasAspectRatio.allCases, id: \.self) { ratio in
+                            Text(LocalizedStringKey(ratio.title)).tag(ratio)
+                        }
+                    }
+                    LabeledSlider(value: $project.settings.padding, range: 0...160, label: "Padding", suffix: "px", decimals: 0)
+                    LabeledSlider(value: $project.settings.cornerRadius, range: 0...52, label: "Corners", suffix: "px", decimals: 0)
+                    LabeledSlider(value: $project.settings.shadow, range: 0...0.8, label: "Shadow", suffix: "%", multiplier: 100, decimals: 0)
+                }
             }
             InspectorSection("Content crop") {
                 Picker("Preset", selection: cropPresetBinding) {
@@ -396,141 +571,8 @@ struct EditorInspectorView: View {
                 .font(.system(size: 10, weight: .medium))
 
             }
-            InspectorSection("Background") {
-                LazyVGrid(
-                    columns: Array(repeating: GridItem(.flexible(), spacing: 7), count: 4),
-                    spacing: 8
-                ) {
-                    ForEach(BackgroundPreset.allCases) { preset in
-                        Button {
-                            project.settings.backgroundStyle = .gradient
-                            project.settings.backgroundColor = preset.primaryHex
-                            project.settings.secondaryBackgroundColor = preset.secondaryHex
-                        } label: {
-                            BackgroundPresetSwatch(
-                                preset: preset,
-                                isSelected: project.settings.backgroundStyle == .gradient
-                                    && preset.matches(
-                                        primary: project.settings.backgroundColor,
-                                        secondary: project.settings.secondaryBackgroundColor
-                                    )
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .help(preset.title)
-                        .accessibilityLabel("\(preset.title) background")
-                    }
-                }
-                Picker("Style", selection: $project.settings.backgroundStyle) {
-                    Text("Solid").tag(BackgroundStyle.solid)
-                    Text("Gradient").tag(BackgroundStyle.gradient)
-                    Text("Image").tag(BackgroundStyle.image)
-                }
-                if project.settings.backgroundStyle == .image {
-                    if let catalog = bundledBackgroundCatalog, !bundledBackgrounds.isEmpty {
-                        Text("FOCUS STUDIO BACKGROUNDS")
-                            .font(.system(size: 8, weight: .bold))
-                            .tracking(0.55)
-                            .foregroundStyle(StudioTheme.secondaryText)
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(bundledBackgrounds) { asset in
-                                    let path = catalog.fileURL(for: asset).path
-                                    Button {
-                                        project.settings.backgroundStyle = .image
-                                        project.settings.backgroundImagePath = path
-                                    } label: {
-                                        BackgroundAssetSwatch(
-                                            url: catalog.fileURL(for: asset),
-                                            isSelected: project.settings.backgroundImagePath == path
-                                        )
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help(Text(verbatim: "\(asset.title) · \(asset.mood)"))
-                                    .accessibilityLabel(Text(verbatim: asset.title))
-                                }
-                            }
-                        }
-                    }
-                    if systemWallpapers.isEmpty {
-                        Text("No readable macOS wallpapers were found on this Mac.")
-                            .font(.system(size: 9))
-                            .foregroundStyle(StudioTheme.secondaryText)
-                    } else {
-                        Text("MACOS WALLPAPERS")
-                            .font(.system(size: 8, weight: .bold))
-                            .tracking(0.55)
-                            .foregroundStyle(StudioTheme.secondaryText)
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(Array(systemWallpapers.prefix(16))) { wallpaper in
-                                    Button {
-                                        project.settings.backgroundStyle = .image
-                                        project.settings.backgroundImagePath = wallpaper.path
-                                    } label: {
-                                        WallpaperSwatch(
-                                            wallpaper: wallpaper,
-                                            isSelected: project.settings.backgroundImagePath == wallpaper.path
-                                        )
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help(wallpaper.displayName)
-                                }
-                            }
-                        }
-                    }
-
-                    HStack(spacing: 8) {
-                        Button("Import image…") {
-                            Task {
-                                if let path = await model.importBackgroundImage(for: project) {
-                                    project.settings.backgroundStyle = .image
-                                    project.settings.backgroundImagePath = path
-                                }
-                            }
-                        }
-                        if project.settings.backgroundImagePath != nil {
-                            Button {
-                                project.settings.backgroundImagePath = nil
-                            } label: {
-                                Image(systemName: "xmark")
-                            }
-                            .help("Remove background image")
-                        }
-                    }
-                    .font(.system(size: 9, weight: .medium))
-
-                    if let path = project.settings.backgroundImagePath {
-                        Text(URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent)
-                            .font(.system(size: 9, weight: .medium))
-                            .foregroundStyle(StudioTheme.secondaryText)
-                            .lineLimit(1)
-                        LabeledSlider(
-                            value: backgroundBlurBinding,
-                            range: 0...60,
-                            label: "Blur",
-                            suffix: "px",
-                            decimals: 0
-                        )
-                        LabeledSlider(
-                            value: backgroundBrightnessBinding,
-                            range: -0.5...0.35,
-                            label: "Brightness",
-                            suffix: "%",
-                            multiplier: 100,
-                            decimals: 0
-                        )
-                    }
-                } else {
-                    ColorPicker("Primary", selection: hexColorBinding($project.settings.backgroundColor))
-                        .font(.system(size: 11))
-                    if project.settings.backgroundStyle == .gradient {
-                        ColorPicker("Secondary", selection: hexColorBinding($project.settings.secondaryBackgroundColor))
-                            .font(.system(size: 11))
-                    }
-                }
-            }
         }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: project.settings.backgroundStyle)
     }
 
     private var cursorInspector: some View {
@@ -551,8 +593,12 @@ struct EditorInspectorView: View {
                         .font(.system(size: 11))
                         .disabled(!project.settings.resolvedShowCursor)
                 }
-                LabeledSlider(value: $project.settings.cursorScale, range: 0.5...3, label: "Size", suffix: "×", decimals: 2)
-                    .disabled(!project.settings.resolvedShowCursor)
+                LabeledSlider(value: Binding(
+                    get: { project.settings.resolvedCursorScale },
+                    set: { project.settings.cursorScale = $0 }
+                ), range: ProjectSettings.cursorScaleRange, label: "Size", suffix: "×", decimals: 2)
+                .accessibilityIdentifier("cursor.size")
+                .disabled(!project.settings.resolvedShowCursor)
                 Picker("Cursor press", selection: pressStyleBinding) {
                     ForEach(ClickPressStyle.allCases, id: \.self) { style in
                         Text(LocalizedStringKey(style.title)).tag(style)
@@ -607,12 +653,6 @@ struct EditorInspectorView: View {
 
     private var selectedVideoPlacement: DemoVideoClipPlacement? {
         videoTimeline?.placements.first { $0.clip.id == selectedClipID }
-    }
-
-    private var canSplitVideoAtPlayhead: Bool {
-        videoTimeline?.placements.contains {
-            currentTime > $0.start + 0.1 && currentTime < $0.end - 0.1
-        } == true
     }
 
     private func syncVideoDrafts() {
@@ -704,15 +744,19 @@ struct EditorInspectorView: View {
                 .accessibilityIdentifier("video.selectedClip")
 
                 HStack(spacing: 8) {
-                    Button {
-                        guard let placement = timeline.placements.first(where: {
-                            currentTime > $0.start + 0.1 && currentTime < $0.end - 0.1
-                        }) else { return }
-                        selectedClipID = placement.clip.id
-                        onVideoEdit(.split(clipID: placement.clip.id, at: currentTime))
-                    } label: { Label("Split at playhead", systemImage: "scissors") }
-                        .disabled(!canSplitVideoAtPlayhead)
-                        .accessibilityIdentifier("video.split")
+                    EditorPlaybackTimeReader(clock: playbackClock) { time in
+                        Button {
+                            guard let placement = timeline.placements.first(where: {
+                                currentTime > $0.start + 0.1 && currentTime < $0.end - 0.1
+                            }) else { return }
+                            selectedClipID = placement.clip.id
+                            onVideoEdit(.split(clipID: placement.clip.id, at: currentTime))
+                        } label: { Label("Split at playhead", systemImage: "scissors") }
+                            .disabled(!timeline.placements.contains {
+                                time > $0.start + 0.1 && time < $0.end - 0.1
+                            })
+                            .accessibilityIdentifier("video.split")
+                    }
                     Button(action: onUndoVideoEdit) {
                         Label("Undo", systemImage: "arrow.uturn.backward")
                     }
@@ -901,7 +945,7 @@ struct EditorInspectorView: View {
             }
         } else {
             Label("Video timeline unavailable", systemImage: "exclamationmark.triangle")
-                .foregroundStyle(StudioTheme.yellow)
+                .foregroundStyle(StudioTheme.warning)
         }
     }
 
@@ -930,11 +974,13 @@ struct EditorInspectorView: View {
                 }
             }
 
+            EditorVoiceoverSection(project: $project, insertionTime: { playbackClock.time }, pausePlayback: onPausePlayback)
+
             if project.settings.productDemoAudio != nil {
                 InspectorSection("Captured audio") {
                     LabeledSlider(
                         value: audioBinding(\.sourceAudioVolume),
-                        range: 0...1,
+                        range: 0...2,
                         label: "Original",
                         suffix: "%",
                         multiplier: 100,
@@ -975,7 +1021,7 @@ struct EditorInspectorView: View {
                                 }
                                 .padding(.horizontal, 8)
                                 .frame(height: 38)
-                                .background(Color.white.opacity(isSelectedMusic(asset) ? 0.07 : 0.025))
+                                .background((isSelectedMusic(asset) ? StudioTheme.controlPressed : StudioTheme.inset))
                                 .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                             }
                             .buttonStyle(.plain)
@@ -1077,16 +1123,30 @@ struct EditorInspectorView: View {
     private var animationInspector: some View {
         Group {
             InspectorSection("Screen animation") {
+                Button("Apply relaxed pacing") {
+                    var updated = project
+                    TimelineMath.applyRelaxedZoomPacing(in: &updated)
+                    project = updated
+                }
+                .controlSize(.small)
+                .help("Retimes automatic zooms. Manual edits stay as they are. You can undo this change.")
+                .accessibilityIdentifier("animation.relaxedPacing")
                 Picker("Style", selection: $project.settings.screenAnimation) {
                     ForEach(ScreenAnimationStyle.allCases, id: \.self) { style in
                         Text(LocalizedStringKey(style.title)).tag(style)
                     }
                 }
                 LabeledSlider(value: zoomTimingBinding(\.zoomEaseIn), range: 0.05...1, label: "Zoom in", suffix: "s", decimals: 2)
-                LabeledSlider(value: zoomHoldBinding, range: 0.2...3, label: "Click hold", suffix: "s", decimals: 2)
+                LabeledSlider(value: zoomHoldBinding, range: 0.2...3, label: "Hold at full zoom", suffix: "s", decimals: 2)
                 LabeledSlider(value: zoomTimingBinding(\.zoomEaseOut), range: 0.05...1.4, label: "Zoom out", suffix: "s", decimals: 2)
                 LabeledSlider(value: zoomChainGapBinding, range: 0...ProjectSettings.maximumZoomChainGap, label: "Link nearby clicks", suffix: "s", decimals: 1)
                 LabeledSlider(value: zoomFollowBinding, range: 0...1, label: "Follow cursor", suffix: "%", multiplier: 100, decimals: 0)
+                LabeledSlider(value: Binding(
+                    get: { project.settings.resolvedZoomFollowSpeed },
+                    set: { project.settings.zoomFollowSpeed = $0 }
+                ), range: ProjectSettings.zoomFollowSpeedRange, label: "Follow speed", suffix: "×", decimals: 2)
+                .disabled(project.settings.resolvedZoomFollowsCursor == 0)
+                .accessibilityIdentifier("animation.zoomFollowSpeed")
             }
             InspectorSection("Typing focus") {
                 Toggle("Hold zoom while typing", isOn: typingZoomBinding(\.enabled))
@@ -1291,11 +1351,46 @@ struct EditorInspectorView: View {
         Binding(
             get: { project.settings.zoomHold },
             set: { newValue in
-                let oldValue = project.settings.zoomHold
-                project.settings.zoomHold = newValue
-                TimelineMath.adjustAutomaticClickHold(in: &project, by: newValue - oldValue)
+                var updated = project
+                TimelineMath.setAutomaticZoomTiming(in: &updated, hold: newValue)
+                project = updated
             }
         )
+    }
+
+    @ViewBuilder
+    private func segmentFollowSpeedControl(_ segment: ZoomSegment) -> some View {
+        let override = Binding<Double?>(
+            get: { project.zoomSegments.first { $0.id == segment.id }?.zoomFollowSpeed },
+            set: { value in
+                guard let index = project.zoomSegments.firstIndex(where: { $0.id == segment.id }) else { return }
+                // Speed alone leaves an automatic cue's timing and entrance intact.
+                project.zoomSegments[index].zoomFollowSpeed = value
+            }
+        )
+        let projectSpeed = project.settings.resolvedZoomFollowSpeed
+        Picker("Follow speed", selection: Binding(
+            get: { override.wrappedValue != nil },
+            set: { custom in override.wrappedValue = custom ? projectSpeed : nil }
+        )) {
+            Text("Project · \(projectSpeed, specifier: "%.2f")×").tag(false)
+            Text("Custom").tag(true)
+        }
+        .accessibilityIdentifier("editor.zoomFollowSpeedMode")
+        if segment.zoomFollowSpeed != nil {
+            let speed = segment.resolvedZoomFollowSpeed(settings: project.settings)
+            HStack {
+                Slider(value: Binding(get: { speed }, set: { override.wrappedValue = $0 }),
+                       in: ProjectSettings.zoomFollowSpeedRange)
+                    .accessibilityLabel(Text("Follow speed"))
+                    .accessibilityValue(Text("\(speed, specifier: "%.2f")×"))
+                    .accessibilityIdentifier("editor.zoomFollowSpeed")
+                Text("\(speed, specifier: "%.2f")×")
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundStyle(StudioTheme.secondaryText)
+            }
+            .controlSize(.small)
+        }
     }
 
     private var zoomFollowBinding: Binding<Double> {
@@ -1321,17 +1416,11 @@ struct EditorInspectorView: View {
         Binding(
             get: { project.settings[keyPath: keyPath] },
             set: { value in
-                let previous = project.settings[keyPath: keyPath]
-                project.settings[keyPath: keyPath] = value
-                if keyPath == \ProjectSettings.zoomEaseOut {
-                    // Keep the hold's release time and the user's retiming intact;
-                    // only the outgoing envelope gains/loses this duration.
-                    TimelineMath.adjustAutomaticHold(
-                        in: &project.zoomSegments,
-                        by: value - previous,
-                        duration: project.duration
-                    )
-                }
+                var updated = project
+                TimelineMath.setAutomaticZoomTiming(in: &updated,
+                    easeIn: keyPath == \ProjectSettings.zoomEaseIn ? value : nil,
+                    easeOut: keyPath == \ProjectSettings.zoomEaseOut ? value : nil)
+                project = updated
             }
         )
     }
@@ -1400,12 +1489,12 @@ struct EditorInspectorView: View {
     }
 }
 
-// MARK: - Captions
+// MARK: - Chapters
 
-private let chapterTint = Color(red: 0.13, green: 0.66, blue: 0.80)
+private let chapterTint = StudioTheme.cyanTrack
 
 extension EditorInspectorView {
-    /// Chapters in playback order; numbering matches the timeline, SRT and video.
+    /// Chapters in timeline order.
     private var sortedChapters: [DemoChapter] {
         (project.chapters ?? []).sorted(by: ChapterMath.precedes)
     }
@@ -1420,12 +1509,12 @@ extension EditorInspectorView {
     }
 
     @ViewBuilder
-    private var captionsInspector: some View {
+    private var chaptersInspector: some View {
         let chapters = sortedChapters
         InspectorSection("Chapters") {
             if chapters.isEmpty {
                 HStack(spacing: 7) {
-                    Image(systemName: "captions.bubble")
+                    Image(systemName: "bookmark")
                     Text("No chapters")
                 }
                 .font(.system(size: 10))
@@ -1441,13 +1530,10 @@ extension EditorInspectorView {
             HStack(spacing: 8) {
                 Button("Add chapter", action: addChapter)
                     .help("Add a 4-second chapter after the last one")
-                    .accessibilityIdentifier("captions.addChapter")
+                    .accessibilityIdentifier("chapters.addChapter")
                 Button("From zooms", action: deriveChaptersFromZooms)
                     .help("Create chapters from the zoom blocks")
-                    .accessibilityIdentifier("captions.fromZooms")
-                Button("Export SRT…", action: exportSRT)
-                    .disabled(chapters.isEmpty)
-                    .help("Save captions as a SubRip subtitle file")
+                    .accessibilityIdentifier("chapters.fromZooms")
             }
             .font(.system(size: 10, weight: .medium))
             .controlSize(.small)
@@ -1459,13 +1545,7 @@ extension EditorInspectorView {
                 TextField("Title", text: chapter.title)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 11))
-                    .accessibilityIdentifier("captions.title")
-                TextField("Caption", text: chapter.caption, axis: .vertical)
-                    .lineLimit(1...3)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11))
-                    .help("Shown on the video; the title is used when empty")
-                    .accessibilityIdentifier("captions.caption")
+                    .accessibilityIdentifier("chapters.title")
                 NumberField(
                     title: "Start",
                     value: chapterTimeBinding(chapter, value: \.start, edit: ChapterEdit.start),
@@ -1492,45 +1572,18 @@ extension EditorInspectorView {
             .id(selected.id)
         }
 
-        InspectorSection("Style") {
-            Picker("Position", selection: captionStyleBinding(\.position)) {
-                Text("Bottom").tag(CaptionPosition.bottom)
-                Text("Top").tag(CaptionPosition.top)
-            }
-            LabeledSlider(
-                value: captionStyleBinding(\.scale),
-                range: CaptionStyle.scaleRange,
-                label: "Size",
-                suffix: "×",
-                decimals: 2
-            )
-            Toggle("Chapter number", isOn: captionStyleBinding(\.showsChapterNumber))
-                .font(.system(size: 11))
-                .help("Show the chapter number on the caption")
-            ColorPicker("Accent", selection: accentColorBinding, supportsOpacity: false)
-                .font(.system(size: 11))
-                .disabled(!project.settings.resolvedCaptionStyle.showsChapterNumber)
-        }
-
         InspectorSection("AI") {
             TextField("What does this demo show?", text: productDescriptionBinding, axis: .vertical)
                 .lineLimit(1...4)
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 11))
-                .help("Used to write chapter titles and captions")
-                .accessibilityIdentifier("captions.productDescription")
+                .accessibilityIdentifier("chapters.productDescription")
             HStack(spacing: 8) {
                 Button("Generate chapters", action: generateChapters)
                     .help(LocalizedStringKey(textCompletion == nil
                         ? "Set up an AI model in Settings"
                         : "Write chapters from the clicks, zooms and typing"))
-                    .accessibilityIdentifier("captions.generate")
-                Button("Polish captions", action: polishCaptions)
-                    .disabled(chapters.isEmpty)
-                    .help(LocalizedStringKey(textCompletion == nil
-                        ? "Set up an AI model in Settings"
-                        : "Rewrite every caption concisely"))
-                    .accessibilityIdentifier("captions.polish")
+                    .accessibilityIdentifier("chapters.generate")
                 if isGeneratingChapters {
                     ProgressView().controlSize(.small)
                 }
@@ -1538,8 +1591,8 @@ extension EditorInspectorView {
             .font(.system(size: 10, weight: .medium))
             .controlSize(.small)
             .disabled(textCompletion == nil || isGeneratingChapters)
-            if let captionsMessage {
-                Text(verbatim: captionsMessage)
+            if let chapterError {
+                Text(verbatim: chapterError)
                     .font(.system(size: 9))
                     .foregroundStyle(StudioTheme.red)
                     .lineLimit(3)
@@ -1579,7 +1632,7 @@ extension EditorInspectorView {
         }
         .padding(.horizontal, 7)
         .frame(height: 36)
-        .background(Color.white.opacity(isSelected ? 0.08 : 0.025))
+        .background((isSelected ? StudioTheme.controlPressed : StudioTheme.inset))
         .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -1590,7 +1643,7 @@ extension EditorInspectorView {
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text("Chapter \(number)"))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .accessibilityIdentifier("captions.chapter.\(chapter.id.uuidString)")
+        .accessibilityIdentifier("chapters.chapter.\(chapter.id.uuidString)")
     }
 
     private func seconds(_ value: Double) -> String {
@@ -1624,30 +1677,6 @@ extension EditorInspectorView {
         )
     }
 
-    private func captionStyleBinding<Value>(
-        _ keyPath: WritableKeyPath<CaptionStyle, Value>
-    ) -> Binding<Value> {
-        Binding(
-            get: { project.settings.resolvedCaptionStyle[keyPath: keyPath] },
-            set: { newValue in
-                var style = project.settings.resolvedCaptionStyle
-                style[keyPath: keyPath] = newValue
-                project.settings.captionStyle = style.sanitized
-            }
-        )
-    }
-
-    private var accentColorBinding: Binding<Color> {
-        hexColorBinding(Binding(
-            get: { project.settings.resolvedCaptionStyle.resolvedAccentColorHex },
-            set: { hex in
-                var style = project.settings.resolvedCaptionStyle
-                style.accentColor = hex
-                project.settings.captionStyle = style
-            }
-        ))
-    }
-
     private var productDescriptionBinding: Binding<String> {
         Binding(
             get: { project.settings.productDescription ?? "" },
@@ -1675,22 +1704,7 @@ extension EditorInspectorView {
         let derived = ChapterMath.chaptersFromZooms(project: project) { L10n.format("Chapter %lld", $0) }
         project.chapters = derived
         selectedChapterID = derived.first?.id
-        captionsMessage = nil
-    }
-
-    private func exportSRT() {
-        let panel = NSSavePanel()
-        panel.title = L10n.tr("Export captions")
-        panel.nameFieldStringValue = "\(project.title).srt"
-        panel.allowedContentTypes = [UTType(filenameExtension: "srt", conformingTo: .plainText) ?? .plainText]
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        let text = ChapterMath.srt(for: ChapterMath.sanitized(project.chapters ?? [], duration: project.duration))
-        do {
-            try text.write(to: url, atomically: true, encoding: .utf8)
-            captionsMessage = nil
-        } catch {
-            captionsMessage = error.localizedDescription
-        }
+        chapterError = nil
     }
 
     private func generateChapters() {
@@ -1698,7 +1712,7 @@ extension EditorInspectorView {
         let snapshot = project
         let language = L10n.locale.identifier
         isGeneratingChapters = true
-        captionsMessage = nil
+        chapterError = nil
         Task { @MainActor in
             defer { isGeneratingChapters = false }
             do {
@@ -1710,29 +1724,7 @@ extension EditorInspectorView {
                 project.chapters = chapters
                 selectedChapterID = chapters.first?.id
             } catch {
-                captionsMessage = L10n.tr(error.localizedDescription)
-            }
-        }
-    }
-
-    private func polishCaptions() {
-        guard let provider = textCompletion, !isGeneratingChapters else { return }
-        let snapshot = project
-        let chapters = sortedChapters
-        let language = L10n.locale.identifier
-        isGeneratingChapters = true
-        captionsMessage = nil
-        Task { @MainActor in
-            defer { isGeneratingChapters = false }
-            do {
-                project.chapters = try await DemoChapterGenerator.polishCaptions(
-                    chapters,
-                    project: snapshot,
-                    language: language,
-                    provider: provider
-                )
-            } catch {
-                captionsMessage = L10n.tr(error.localizedDescription)
+                chapterError = L10n.tr(error.localizedDescription)
             }
         }
     }
@@ -1772,95 +1764,62 @@ private enum ContentCropPreset: String, CaseIterable, Identifiable {
     }
 }
 
-/// The same treatment as a system wallpaper swatch, for an image that ships
-/// with the app rather than one found on the Mac.
-private struct BackgroundAssetSwatch: View {
+private struct WallpaperSwatch: View {
     let url: URL
     let isSelected: Bool
-    @State private var thumbnail: NSImage?
+    @State private var thumbnail: CGImage?
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(Color.white.opacity(0.05))
-            if let thumbnail {
-                Image(nsImage: thumbnail)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                Image(systemName: "photo")
-                    .foregroundStyle(StudioTheme.secondaryText)
+        RoundedRectangle(cornerRadius: 7, style: .continuous)
+            .fill(StudioTheme.inset)
+            .frame(maxWidth: .infinity)
+            .frame(height: 48)
+            .overlay {
+                if let thumbnail {
+                    Image(decorative: thumbnail, scale: 1)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Image(systemName: "photo")
+                        .foregroundStyle(StudioTheme.secondaryText)
+                }
             }
-        }
-        .frame(width: 82, height: 48)
-        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .stroke(
-                    isSelected ? Color.white : Color.white.opacity(0.13),
-                    lineWidth: isSelected ? 2 : 1
-                )
-        }
-        .overlay(alignment: .bottomTrailing) {
-            if isSelected {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .shadow(color: .black.opacity(0.55), radius: 2, y: 1)
-                    .padding(4)
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(
+                        isSelected ? StudioTheme.purple : StudioTheme.line,
+                        lineWidth: isSelected ? 2 : 1
+                    )
             }
-        }
-        .task(id: url.path) {
-            guard thumbnail == nil else { return }
-            thumbnail = WallpaperSwatch.loadThumbnail(from: url)
-        }
+            .overlay(alignment: .bottomTrailing) {
+                if isSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.55), radius: 2, y: 1)
+                        .padding(4)
+                }
+            }
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .task(id: url) {
+                let decoded = await WallpaperThumbnails.shared.thumbnail(at: url)
+                if !Task.isCancelled { thumbnail = decoded }
+            }
     }
 }
 
-private struct WallpaperSwatch: View {
-    let wallpaper: SystemWallpaper
-    let isSelected: Bool
-    @State private var thumbnail: NSImage?
+/// Decode only the small swatches, off the UI thread. Opening the inspector
+/// again or scrolling back through the system gallery reuses its thumbnails.
+private actor WallpaperThumbnails {
+    static let shared = WallpaperThumbnails()
+    private let images = NSCache<NSURL, CGImage>()
 
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(Color.white.opacity(0.05))
-            if let thumbnail {
-                Image(nsImage: thumbnail)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                Image(systemName: "photo")
-                    .foregroundStyle(StudioTheme.secondaryText)
-            }
-        }
-        .frame(width: 82, height: 48)
-        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .stroke(
-                    isSelected ? Color.white : Color.white.opacity(0.13),
-                    lineWidth: isSelected ? 2 : 1
-                )
-        }
-        .overlay(alignment: .bottomTrailing) {
-            if isSelected {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .shadow(color: .black.opacity(0.55), radius: 2, y: 1)
-                    .padding(4)
-            }
-        }
-        .task(id: wallpaper.path) {
-            guard thumbnail == nil else { return }
-            thumbnail = Self.loadThumbnail(from: wallpaper.url)
-        }
-    }
+    private init() { images.countLimit = 48 }
 
-    static func loadThumbnail(from url: URL) -> NSImage? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+    func thumbnail(at url: URL) -> CGImage? {
+        if let cached = images.object(forKey: url as NSURL) { return cached }
+        guard !Task.isCancelled, let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -1872,7 +1831,8 @@ private struct WallpaperSwatch: View {
             0,
             options as CFDictionary
         ) else { return nil }
-        return NSImage(cgImage: image, size: .zero)
+        images.setObject(image, forKey: url as NSURL)
+        return image
     }
 }
 
@@ -1902,7 +1862,7 @@ private struct CursorStyleSwatch: View {
         .overlay {
             RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .stroke(
-                    isSelected ? Color.white : Color.white.opacity(0.13),
+                    isSelected ? StudioTheme.purple : StudioTheme.line,
                     lineWidth: isSelected ? 2 : 1
                 )
         }
@@ -1955,7 +1915,7 @@ private struct BackgroundPresetSwatch: View {
             .overlay {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .stroke(
-                        isSelected ? Color.white : Color.white.opacity(0.13),
+                        isSelected ? StudioTheme.purple : StudioTheme.line,
                         lineWidth: isSelected ? 2 : 1
                     )
             }
@@ -2006,7 +1966,7 @@ private struct InspectorDisclosureSection<Content: View>: View {
         }
         .tint(StudioTheme.secondaryText)
         .padding(13)
-        .background(Color.white.opacity(0.025))
+        .background(StudioTheme.inset)
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -2034,7 +1994,7 @@ private struct InspectorSection<Content: View>: View {
             content
         }
         .padding(13)
-        .background(Color.white.opacity(0.025))
+        .background(StudioTheme.inset)
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -2051,12 +2011,16 @@ private struct LabeledSlider: View {
     var multiplier = 1.0
     var decimals = 1
 
+    private var displayValue: String {
+        (value * multiplier).formatted(.number.precision(.fractionLength(decimals))) + suffix
+    }
+
     var body: some View {
         VStack(spacing: 6) {
             HStack {
                 Text(LocalizedStringKey(label))
                 Spacer()
-                Text("\((value * multiplier).formatted(.number.precision(.fractionLength(decimals))))\(suffix)")
+                Text(verbatim: displayValue)
                     .fontDesign(.monospaced)
                     .foregroundStyle(StudioTheme.secondaryText)
             }
@@ -2064,6 +2028,7 @@ private struct LabeledSlider: View {
             Slider(value: $value, in: range)
                 .controlSize(.small)
                 .accessibilityLabel(Text(LocalizedStringKey(label)))
+                .accessibilityValue(Text(verbatim: displayValue))
         }
     }
 }

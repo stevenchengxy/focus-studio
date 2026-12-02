@@ -8,13 +8,14 @@ struct EditorView: View {
     @EnvironmentObject private var model: StudioModel
     @Binding var project: RecordingProject
 
-    @State private var currentTime = 0.0
+    @State private var playbackClock = EditorPlaybackClock()
     @State private var isPlaying = false
     @State private var seekRevision = 0
     @State private var showsShortcuts = false
-    @State private var selectedZoomID: UUID?
     @State private var selectedChapterID: UUID?
     @State private var selectedClipID: UUID?
+    @State private var selectedRegionEffectID: UUID?
+    @State private var regionSelectionRequest: RegionSelectionRequest?
     // QA hook, mirroring FOCUS_STUDIO_START_DESTINATION: opens the editor on a
     // named inspector tab so a panel can be screenshotted without scripted clicks.
     @State private var selectedTool: EditorTool = ProcessInfo.processInfo
@@ -22,14 +23,19 @@ struct EditorView: View {
         .flatMap(EditorTool.init(rawValue:)) ?? .video
     @State private var renderError: String?
     @State private var exportMessage: String?
+    @State private var exportNeedsAccount = false
     @State private var videoEditMessage: String?
     @State private var isApplyingVideoEdit = false
     @State private var isImportingMedia = false
     @Namespace private var toolHighlight
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
+
+    private var zoomSelection: Binding<UUID?> { model.editorZoomSelection(for: project.id) }
 
     var body: some View {
+        let _ = EditorPlaybackMetrics.record("editor.body")
         VStack(spacing: 0) {
             editorToolbar
             Divider().overlay(StudioTheme.line)
@@ -40,10 +46,10 @@ struct EditorView: View {
 
                 VStack(spacing: 0) {
                     ZStack {
-                        Color.black.opacity(0.12)
+                        StudioTheme.inset
                         ProjectPreviewView(
                             project: project,
-                            currentTime: $currentTime,
+                            playbackClock: playbackClock,
                             isPlaying: $isPlaying,
                             seekRevision: seekRevision,
                             renderError: $renderError
@@ -59,23 +65,28 @@ struct EditorView: View {
                     EditorTimelineView(
                         project: $project,
                         currentTime: seekBinding,
-                        selectedZoomID: $selectedZoomID,
+                        playbackClock: playbackClock,
+                        selectedZoomID: zoomSelection,
                         selectedChapterID: $selectedChapterID,
                         selectedClipID: $selectedClipID,
+                        selectedRegionEffectID: $selectedRegionEffectID,
                         selectedTool: $selectedTool,
                         onVideoEdit: applyVideoEdit,
                         onInsertMedia: insertMediaAsset,
-                        isVideoEditing: isApplyingVideoEdit
+                        isVideoEditing: isApplyingVideoEdit,
+                        onAddRegionEffect: { presentRegionSelection(nil) }
                     )
                 }
 
                 Divider().overlay(StudioTheme.line)
                 EditorInspectorView(
                     project: $project,
-                    selectedZoomID: $selectedZoomID,
+                    selectedZoomID: zoomSelection,
                     selectedChapterID: $selectedChapterID,
                     selectedClipID: $selectedClipID,
+                    selectedRegionEffectID: $selectedRegionEffectID,
                     currentTime: seekBinding,
+                    playbackClock: playbackClock,
                     tool: selectedTool,
                     isVideoEditing: isApplyingVideoEdit,
                     canUndoVideoEdit: model.canUndoVideoEdit(projectID: project.id),
@@ -88,7 +99,9 @@ struct EditorView: View {
                     onInsertMedia: { insertMediaAsset($0, atIndex: insertionIndex(at: currentTime)) },
                     onImportSharedMedia: importSharedMedia,
                     onSaveMediaToShared: saveMediaToShared,
-                    isImportingMedia: isImportingMedia
+                    isImportingMedia: isImportingMedia,
+                    onSelectRegion: presentRegionSelection,
+                    onPausePlayback: { isPlaying = false }
                 )
                 .id(selectedTool)
                 .transition(StudioMotion.panel(reduceMotion: reduceMotion))
@@ -97,10 +110,18 @@ struct EditorView: View {
             }
         }
         .background(EditorKeyboardBridge(enabled: !model.isExportingFromEditor && !isApplyingVideoEdit
-            && !isImportingMedia && exportMessage == nil && videoEditMessage == nil && !showsShortcuts,
+            && !isImportingMedia && regionSelectionRequest == nil && exportMessage == nil && videoEditMessage == nil && !showsShortcuts,
             perform: handleTransport))
+        .sheet(item: $regionSelectionRequest) { request in
+            EditorRegionSelectionSheet(project: project, request: request) { rect in
+                commitRegionSelection(rect, request: request)
+            }
+        }
         .onAppear(perform: restoreVideoEditPosition)
-        .onDisappear { isPlaying = false }
+        .onDisappear {
+            isPlaying = false
+            zoomSelection.wrappedValue = nil
+        }
         .animation(reduceMotion ? nil : StudioMotion.panelAnimation, value: selectedTool)
         .overlay {
             if model.isExportingFromEditor {
@@ -122,6 +143,12 @@ struct EditorView: View {
             get: { exportMessage != nil },
             set: { if !$0 { exportMessage = nil } }
         )) {
+            if exportNeedsAccount {
+                Button("Account settings") {
+                    AppSettingsNavigation.shared.selection = .account
+                    openSettings()
+                }
+            }
             Button("OK", role: .cancel) {}
         } message: {
             Text(exportMessage ?? "")
@@ -134,17 +161,26 @@ struct EditorView: View {
         } message: {
             Text(videoEditMessage ?? "")
         }
-        .onChange(of: selectedZoomID) { _, id in
-            if id != nil { selectedChapterID = nil; selectedTool = .zoom }
+        .onChange(of: zoomSelection.wrappedValue) { _, id in
+            if id != nil { selectedChapterID = nil; selectedRegionEffectID = nil; selectedTool = .zoom }
         }
         .onChange(of: selectedChapterID) { _, id in
-            if id != nil { selectedZoomID = nil; selectedTool = .captions }
+            if id != nil { zoomSelection.wrappedValue = nil; selectedRegionEffectID = nil; selectedTool = .chapters }
         }
         .onChange(of: selectedClipID) { _, id in
             if id != nil {
-                selectedZoomID = nil
+                zoomSelection.wrappedValue = nil
                 selectedChapterID = nil
+                selectedRegionEffectID = nil
                 selectedTool = .video
+            }
+        }
+        .onChange(of: selectedRegionEffectID) { _, id in
+            if id != nil {
+                zoomSelection.wrappedValue = nil
+                selectedChapterID = nil
+                selectedClipID = nil
+                selectedTool = .focus
             }
         }
     }
@@ -173,13 +209,20 @@ struct EditorView: View {
 
             Spacer()
 
-            Picker("Aspect", selection: $project.settings.aspectRatio) {
+            Picker("Aspect", selection: Binding(
+                get: { project.settings.resolvedCanvasAspectRatio },
+                set: { project.settings.aspectRatio = $0 }
+            )) {
                 ForEach(CanvasAspectRatio.allCases, id: \.self) { ratio in
                     Text(LocalizedStringKey(ratio.title)).tag(ratio)
                 }
             }
             .labelsHidden()
             .frame(width: 90)
+            .disabled(!project.settings.hasDecorativeBackground)
+            .help(LocalizedStringKey(project.settings.hasDecorativeBackground
+                ? "Canvas aspect ratio"
+                : "No background uses the source aspect ratio without padding, corners or shadow."))
 
             Button {
                 seek(to: currentTime - 5)
@@ -198,6 +241,7 @@ struct EditorView: View {
 
             Spacer()
 
+            StudioAppearanceMenu()
             AppLanguageMenu()
 
             Button {
@@ -237,7 +281,7 @@ struct EditorView: View {
                         Text(LocalizedStringKey(tool.title))
                             .font(.system(size: 8, weight: .medium))
                     }
-                    .foregroundStyle(selectedTool == tool ? .white : StudioTheme.secondaryText)
+                    .foregroundStyle(selectedTool == tool ? StudioTheme.purple : StudioTheme.secondaryText)
                     .frame(width: 51, height: 49)
                     .background {
                         if selectedTool == tool {
@@ -256,6 +300,58 @@ struct EditorView: View {
         .padding(.vertical, 13)
         .frame(width: 64)
         .background(StudioTheme.panel)
+    }
+
+    private func presentRegionSelection(_ effectID: UUID?) {
+        guard !isApplyingVideoEdit, !isImportingMedia, !model.isExportingFromEditor else { return }
+        guard let timeline = try? DemoVideoTimeline(project: project) else { return }
+        let existing = project.regionEffects?.first { $0.id == effectID }
+        let placement = existing.flatMap { effect in timeline.placements.first { $0.clip.id == effect.clipID } }
+            ?? timeline.placements.first { currentTime >= $0.start && currentTime < $0.end }
+            ?? timeline.placements.last
+        guard let placement else { return }
+        isPlaying = false
+        let sourceTime = EditorRegionTiming.selectionSourceTime(effect: existing, clip: placement.clip,
+            timelineStart: placement.start, currentTime: currentTime)
+        regionSelectionRequest = RegionSelectionRequest(
+            effectID: existing?.id, clipID: placement.clip.id,
+            sourceTime: sourceTime, initialRect: existing?.rect)
+    }
+
+    private func commitRegionSelection(_ rect: NormalizedRegionRect, request: RegionSelectionRequest) {
+        guard let timeline = try? DemoVideoTimeline(project: project),
+              let placement = timeline.placements.first(where: { $0.clip.id == request.clipID }) else { return }
+        var effects = project.regionEffects ?? []
+        if let id = request.effectID, let index = effects.firstIndex(where: { $0.id == id }) {
+            effects[index].rect = rect
+            do { try RegionEffectValidator.validate(effects[index], in: project, excludingID: id) }
+            catch { videoEditMessage = L10n.tr(error.localizedDescription); return }
+            selectedRegionEffectID = id
+        } else {
+            guard let range = EditorRegionTiming.availableRange(in: placement.clip, project: project,
+                                                                near: request.sourceTime) else {
+                videoEditMessage = L10n.tr("No room for another emphasis in this clip. Shorten or remove an existing effect.")
+                return
+            }
+            let length = min(3, range.upperBound - range.lowerBound)
+            let sourceStart = request.sourceTime.clamped(to: range.lowerBound...(range.upperBound - length))
+            let effect = RegionEffect(clipID: placement.clip.id,
+                sourceStart: max(placement.clip.sourceStart, sourceStart),
+                sourceEnd: min(placement.clip.sourceEnd, sourceStart + length),
+                rect: rect)
+            do { try RegionEffectValidator.validate(effect, in: project) }
+            catch { videoEditMessage = L10n.tr(error.localizedDescription); return }
+            effects.append(effect)
+            selectedRegionEffectID = effect.id
+            seek(to: placement.start + sourceStart - placement.clip.sourceStart + length / 2)
+        }
+        project.regionEffects = effects
+        selectedTool = .focus
+    }
+
+    private var currentTime: Double {
+        get { playbackClock.time }
+        nonmutating set { playbackClock.update(newValue) }
     }
 
     private var seekBinding: Binding<Double> {
@@ -450,7 +546,8 @@ struct EditorView: View {
         case .undo: undoVideoEdit()
         case .redo: redoVideoEdit()
         case .deselect:
-            selectedZoomID = nil
+            selectedRegionEffectID = nil
+            zoomSelection.wrappedValue = nil
             selectedChapterID = nil
             selectedClipID = nil
         }
@@ -495,15 +592,18 @@ struct EditorView: View {
                 .accessibilityLabel("Redo edit")
                 .accessibilityIdentifier("editor.redo")
 
-            Text(currentTime.editorTimecode)
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundStyle(StudioTheme.text)
-                .accessibilityIdentifier("editor.timecode")
-                .frame(width: 82)
-            Slider(value: seekBinding, in: 0...max(project.duration, 0.001))
-                .tint(StudioTheme.purple)
-                .controlSize(.small)
-                .accessibilityLabel("Playback position")
+            EditorPlaybackTimeReader(clock: playbackClock) { time in
+                Text(time.editorTimecode)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(StudioTheme.text)
+                    .accessibilityIdentifier("editor.timecode")
+                    .frame(width: 82)
+                Slider(value: Binding(get: { time }, set: { seek(to: $0) }),
+                       in: 0...max(project.duration, 0.001))
+                    .tint(StudioTheme.purple)
+                    .controlSize(.small)
+                    .accessibilityLabel("Playback position")
+            }
             Text(project.duration.editorTimecode)
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(StudioTheme.secondaryText)
@@ -539,7 +639,7 @@ struct EditorView: View {
             Spacer()
             Text(LocalizedStringKey(key)).font(.system(size: 10, weight: .medium, design: .monospaced))
                 .padding(.horizontal, 7).padding(.vertical, 3)
-                .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
+                .background(StudioTheme.controlFill, in: RoundedRectangle(cornerRadius: 4))
         }.font(.system(size: 11))
     }
 
@@ -553,11 +653,15 @@ struct EditorView: View {
         // The model holds the export's state so automation leaves the editor
         // alone while it renders.
         let snapshot = project
+        exportNeedsAccount = false
         Task {
             do {
                 let result = try await model.exportFromEditor(snapshot, to: url)
                 exportMessage = L10n.format("Exported %lld × %lld at %lld fps to %@.", result.width, result.height, result.frameRate, result.outputURL.lastPathComponent)
             } catch {
+                exportNeedsAccount = error is ExportRecoveryRequired || ((error as? SubscriptionServiceError).map {
+                    ["sign_in_required", "subscription_required"].contains($0.code)
+                } ?? false)
                 exportMessage = L10n.format("Export failed: %@", error.localizedDescription)
             }
         }

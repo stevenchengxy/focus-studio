@@ -184,6 +184,13 @@ public struct AIAssistantContext: Sendable {
     /// The in-app video model chosen in Settings or the assistant composer.
     /// External automation keeps its explicit tool argument instead.
     public var preferredVideoModelID: @MainActor @Sendable () -> String? = { nil }
+    /// Narration uses a separate, user-selected gateway. Keys never enter tool arguments.
+    public var speechConfiguration: (@MainActor @Sendable () throws -> SpeechGenerationConfiguration)?
+    public var speechAPIKey: (@MainActor @Sendable (SpeechProviderKind) throws -> String)?
+    /// App-owned approval for the exact script/model before a billable request.
+    public var confirmSpeechGeneration: (@MainActor @Sendable (String) async -> Bool)?
+    /// Test seam; production uses SpeechGenerationService.
+    public var speechGenerate: (@Sendable (SpeechGenerationRequest, String) async throws -> SpeechGenerationResult)?
     /// The projects library root. Exports never write inside it except into
     /// the open project's `ai/` folder. Nil when unknown (unit tests).
     public var projectsDirectory: URL?
@@ -205,6 +212,8 @@ public struct AIAssistantContext: Sendable {
     /// Measured progress for long calls (exports), next to the text progress
     /// every tool gets. Nil when nobody listens.
     public var numericProgress: AIToolProgressHandler?
+    /// Server-backed quota/subscription gate; every production context supplies it.
+    public var exportAuthorization: (any ExportAuthorizing)?
     /// Asks the person using the app whether an external start_recording may
     /// record sound their own recorder settings leave off (the app's prompt;
     /// tests pass their own). Only external calls ask; with none set, such a

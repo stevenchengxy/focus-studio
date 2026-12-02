@@ -1,6 +1,6 @@
 ---
 name: focus-studio-mcp
-description: Operate Focus Studio through its MCP tools to record a product demo, edit its video clips, zooms, transitions, captions and sound, then export an MP4. Use for Focus Studio recording, clip trimming or reordering, demo editing, BGM, subtitles and export requests. Paid AI generation is separate.
+description: Operate Focus Studio through its MCP tools to record a product demo, edit its video clips, zooms, transitions, chapters and sound, then export an MP4. Use for Focus Studio recording, demo editing, generated narration, BGM and export requests. Paid narration requires approval in the app; image/video generation is separate.
 ---
 
 # focus-studio-mcp - record, edit and export with Focus Studio over MCP
@@ -36,7 +36,8 @@ recording shows a countdown and a control bar. Focus Studio is the only writer o
 | Status and library | `get_status`, `list_projects`, `get_project`, `rename_project`, `delete_project` |
 | New projects from files | `import_video`, `create_screenshot_demo` |
 | Recording | `list_recording_sources`, `start_recording`, `capture_recording_frame`, `perform_recording_action`, `perform_recording_text`, `stop_recording`, `wait_for_recording` |
-| Editing (by `project_id`) | `analyze_demo_pacing`, `create_demo_cut`, `get_timeline`, `resolve_timeline_frame`, `split_clip`, `trim_clip`, `delete_clip`, `move_clip`, `set_transition`, `set_clip_audio`, `set_image_duration`, `undo_clip_edit`, `redo_clip_edit`, `update_zoom`, `add_zoom`, `remove_zoom`, `set_zoom_style`, `update_settings`, `set_chapters`, `set_background_image`, `set_background_music`, `set_sound_effects` |
+| Editing (by `project_id`) | `analyze_demo_pacing`, `create_demo_cut`, `get_timeline`, `resolve_timeline_frame`, `split_clip`, `trim_clip`, `delete_clip`, `move_clip`, `set_transition`, `set_clip_audio`, `set_image_duration`, `undo_clip_edit`, `redo_clip_edit`, `update_zoom`, `add_zoom`, `remove_zoom`, `add_region_effect`, `update_region_effect`, `delete_region_effect`, `set_zoom_style`, `update_settings`, `set_chapters`, `set_background_image`, `set_background_music`, `set_sound_effects` |
+| Narration and audio | `list_speech_models`, `generate_voiceover`, `edit_voiceover`, `set_audio_mix` |
 | Shared media library | `list_global_media_assets`, `import_global_media_asset`, `add_global_media_to_project` |
 | Current project's media | `list_media_assets`, `import_media_asset`, `insert_media_asset` |
 | Output | `capture_frame`, `export_project`, `assemble_video`, `list_assets` |
@@ -58,7 +59,36 @@ a candidate cut; inspect generated answers, loading animations and audio before 
 Use `update_zoom` with an existing `zoom_id` for individual start/end/target/scale or `motion_preset` changes. `get_project.zooms[]` reports each preset; `get_project.zoom_motion_presets` lists valid values: `classic` (direct, best for dense UI), `tiltReveal` (diagonal tilt then restore), `slideFocus` (sideward reveal), and `softDrift` (gentle floating move). `add_zoom` also accepts `motion_preset`; omission keeps `classic`. Preview moving frames or a draft export to assess the effect; a single still frame cannot prove the motion.
 Use
 `set_zoom_style` for global motion, before those local edits; automatic regeneration can change segments.
+To slow or quicken camera tracking, read `get_project.look.zoomFollowSpeed` and change it with
+`update_settings` (0.25–2×). Camera follow strength is set separately with `zoomFollowsCursor`.
+For one zoom, pass `follow_speed` to `update_zoom` or `add_zoom`. Restore inheritance with
+`update_zoom` and `inherit_follow_speed: true`. Check `follow_speed` and `inherits_follow_speed` in the returned zoom.
+For the current selection, read `get_project.selected_zoom_id` on `get_status.open_project_id`. A null selection means the user needs to choose a zoom.
 If these newer tools are absent from the connected catalog, update Focus Studio before claiming to use them.
+
+For a local highlight (a button, chart or card), inspect `get_timeline`, then
+`capture_frame` with `source_frame: true` at the intended **output** time. That image
+is the actual uncropped source before framing, zoom and effects; its `clip_id`,
+`source_time_seconds` and `coordinate_space` identify the reference. Measure
+`x`, `y`, `width`, `height` as 0–1 fractions of that image, from its top-left.
+Do not use coordinates from the styled preview. Call `add_region_effect` with the
+clip ID, output `start`/`end` inside that clip and the rectangle. Choose `spotlight`
+for local focus, `lift` for an enlarged floating card, `tilt` for a 2D angled entry
+that settles level, `perspective` for a projected card, `magnify` for a circular
+lens centered inside the rectangle, or `outline` for a drawn border. Perspective
+uses `perspective_degrees` (−35–35, default 18); magnify/outline use `outline_width`
+(1–12 pixels at 1080 source height, default 3). `background` is `dim`, `blur` or `none`. `scale` is 1–3,
+`intensity` 0–1, and `ease_in`/`ease_out` are 0–5 seconds. This is a **fixed rectangle**,
+not an object tracker or privacy redaction: bound it to a stable page state and
+inspect moving footage when the page scrolls. Enabled highlights cannot overlap.
+
+`get_project.region_effects` reports every effect's stable ID and source bounds,
+including trimmed-away effects whose visible `start`/`end` are null. Use
+`update_region_effect` with `effect_id` to adjust only specified properties;
+`delete_region_effect` removes only that highlight. Recent changes use the same
+`undo_clip_edit`/`redo_clip_edit` history as the editor. Preview styled frames at
+entry, hold and return, then inspect the exported moving shot; source-frame
+capture alone cannot verify the composed effect.
 
 For precise clip work, call `get_timeline` first. Use `resolve_timeline_frame` with
 either approximate `at_seconds` or a zero-based `frame_index` to obtain the
@@ -84,6 +114,38 @@ independent, so changing or deleting the shared source does not break an existin
 `import_media_asset` when a file should go directly into this project instead of the shared library.
 Confirmed Seedance/Seedream generation through the in-app assistant stores successful output in the
 shared library; adding it to a project remains an explicit step.
+
+### Narrated demos through Codex
+
+After updating Focus Studio and its MCP helper, start a fresh Codex session so its tool catalog refreshes.
+Confirm `list_speech_models` and `generate_voiceover` are available before using this workflow. A
+narrated demo follows **record → finish picture → script → generate speech → mix → verify → export**.
+Keep the original take and use the edited working project's returned ID throughout.
+
+1. Call `list_speech_models`. It reports saved provider/model/voice and key presence, not a live provider
+   catalog or proof of synthesis. Configure the selected provider in **Settings › AI models › AI narration**
+   when needed. MiniMax, OpenAI and OpenAI-compatible services use separate credentials; never put a key in
+   a prompt or tool argument. Do not silently substitute another provider, model or voice.
+2. Finish clip order, trims, joins and zooms, then inspect `get_project` and `get_timeline`. Write short
+   sentences that explain the visible product action. Place them on the **edited output timeline**, allowing
+   room to hear each sentence and see its result. Choose intervals that are free of existing narration. Later video ripple edits also remap audio, so verify timing again after one.
+3. Call `generate_voiceover` with `project_id` and `segments: [{text, start_time}]`: 1–24 short sentences,
+   up to 240 characters each, with ascending output start times. Optional `model`, `voice`, `speed`
+   (0.5–2) refine the configured selection. An optional `provider` must
+   match Settings. Focus Studio displays the provider, model, voice and script for the person's real
+   approval **before** sending a paid request. Do not manufacture approval or replace this step with an
+   unrelated confirmation. The app checks generated audio for overlaps and overflow.
+4. Inspect the receipt and `get_project` for the voiceover IDs and each clip’s measured duration.
+   If a failure reports `requests_sent > 0`, or a
+   call ends without a receipt after synthesis began, do not automatically retry: provider usage may already
+   have been billed. Inspect the project, report the result, and resolve the next paid attempt with the user.
+5. Use `edit_voiceover` to trim, place, fade or change the volume of an existing `voiceover_id`; local audio
+   can also be imported with `action: "add"` and `path`. Use `set_audio_mix` for source volume, music volume
+   and `duck_music`/`duck_level` to lower music during narration. These edits do not regenerate paid speech.
+6. Read `get_project`, inspect `capture_frame` at the narrated actions, and play an exported draft to hear the
+   mix and check speech against the action. Stills cannot verify sound. Export with `export_project`, wait
+   on any returned job, and verify the resulting file has audio and the final sentence plays in full. State which
+   playback and export checks were actually performed.
 
 ### Codex-controlled recording with synchronized pointer and zooms
 
@@ -146,9 +208,10 @@ recording tools for synchronized automated demos. There is no universal CUA even
 5. `get_project` with the `project_id` - duration, settings, zooms with ids, chapters, and the recorded clicks
    and typing moments. Plan zooms and chapters from these times.
 6. Edit: `add_zoom` (`start`, `end`, `x`, `y`, optional `scale` 1.1-3), `remove_zoom` (`id`, `index` or
-   `all: true`), `set_zoom_style`, `set_chapters` (`chapters: [{start, end, title, caption}]`, `append`),
+   `all: true`), `set_zoom_style`, `set_chapters` (`chapters: [{start, end, title}]`, `append`),
    `update_settings` (background, padding, aspect ratio, `exportWidth`, `frameRate`, ...),
-   `set_background_image`, `set_background_music` (`track`: id, title, audio file or `"none"`; `volume`),
+   `set_background_image` (choose a `bundled_id` from `get_status.background_images` or supply a local `path`),
+   `set_background_music` (`track`: id, title, audio file or `"none"`; `volume`),
    `set_sound_effects` (`click`, `zoom`, volumes).
 7. `capture_frame` (`time` in seconds) to look at the result; it returns the rendered frame as an image.
 8. `export_project` with `path: "./demo.mp4"` (relative to your working directory), optional `width`

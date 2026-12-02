@@ -5,6 +5,21 @@ import CoreGraphics
 import Foundation
 import FocusStudioCore
 
+/// NSEvent timestamps and the first captured frame share the system-uptime
+/// clock. Preserve the event time even when AppKit delivers a delayed batch.
+public enum CaptureEventTimestamp {
+    public static func resolve(nativeUptime: TimeInterval, receiptUptime: TimeInterval) -> TimeInterval? {
+        guard receiptUptime.isFinite, receiptUptime >= 0 else { return nil }
+        guard nativeUptime.isFinite, nativeUptime > 0,
+              nativeUptime <= receiptUptime + 0.001 else { return receiptUptime }
+        // Do not turn an old timestamp into a new event: it may belong before
+        // the first video frame or inside a pause. The recording clock rejects
+        // those events after delivery. Tiny clock-rounding differences are safe
+        // to clamp; epoch/future timestamps above are not in the uptime clock.
+        return min(nativeUptime, receiptUptime)
+    }
+}
+
 /// Collects mouse movement and click metadata while a recording is in progress.
 ///
 /// ScreenCaptureKit and `CGEvent.location` both use the Quartz global display
@@ -86,6 +101,9 @@ public final class EventMonitor: ObservableObject {
         .leftMouseDown,
         .rightMouseDown,
         .otherMouseDown,
+        .leftMouseUp,
+        .rightMouseUp,
+        .otherMouseUp,
     ]
 
     public init() {}
@@ -289,7 +307,8 @@ public final class EventMonitor: ObservableObject {
                     x: location.x,
                     y: location.y,
                     kind: .movement,
-                    button: nil
+                    button: nil,
+                    isDragging: NSEvent.pressedMouseButtons != 0
                 ),
                 forceCursorSample: true
             )
@@ -336,7 +355,8 @@ public final class EventMonitor: ObservableObject {
         x: Double,
         y: Double,
         button: MouseButton? = nil,
-        cursorKind: CursorKind? = nil
+        cursorKind: CursorKind? = nil,
+        isDragging: Bool? = nil
     ) {
         consume(
             MouseEventPayload(
@@ -345,9 +365,25 @@ public final class EventMonitor: ObservableObject {
                 y: y,
                 kind: button == nil ? .movement : .mouseDown,
                 button: button,
-                cursorKind: cursorKind
+                cursorKind: cursorKind,
+                isDragging: isDragging ?? (button != nil)
             )
         )
+    }
+
+    /// Exercises native-event timing through the same storage and pause gates
+    /// without posting input or consulting a live mouse event.
+    public func injectNativeEventForTesting(
+        nativeUptime: TimeInterval,
+        receiptUptime: TimeInterval,
+        x: Double,
+        y: Double,
+        button: MouseButton? = nil
+    ) {
+        guard let uptime = CaptureEventTimestamp.resolve(
+            nativeUptime: nativeUptime, receiptUptime: receiptUptime
+        ) else { return }
+        injectEventForTesting(uptime: uptime, x: x, y: y, button: button, cursorKind: .arrow)
     }
 
     public func injectTypingAnchorForTesting(x: Double, y: Double, context: TypingFocusContext) {
@@ -417,6 +453,10 @@ public final class EventMonitor: ObservableObject {
             return
         }
 
+        // Validate the event's native time before it can influence the pointer,
+        // a click ring or the typing-focus anchor. A paused event may be delivered
+        // after resume, when isPaused alone can no longer reject it.
+        guard let relativeTime = pauseClock.mediaTime(at: payload.uptime) else { return }
         if payload.kind == .mouseDown {
             typingResolver?.noteClick(
                 x: payload.x, y: payload.y,
@@ -427,9 +467,6 @@ public final class EventMonitor: ObservableObject {
             eventDiagnostics.mouseEventsOutsideCapture += 1
             return
         }
-
-        guard let relativeTime = pauseClock.mediaTime(at: payload.uptime) else { return }
-        guard payload.uptime >= start else { return }
         let cursorKind = payload.cursorKind ?? cursorKindDetector.kind(
             at: CGPoint(x: payload.x, y: payload.y),
             uptime: payload.uptime
@@ -437,6 +474,7 @@ public final class EventMonitor: ObservableObject {
         let shouldStoreCursor = forceCursorSample
             || payload.kind == .mouseDown
             || cursorKind != lastCursorKind
+            || payload.isDragging != cursorSamples.last?.isDragging
             || relativeTime - lastCursorSampleTime >= max(0, minimumSampleInterval)
 
         if shouldStoreCursor {
@@ -444,7 +482,8 @@ public final class EventMonitor: ObservableObject {
                 time: relativeTime,
                 x: point.x,
                 y: point.y,
-                cursorKind: cursorKind
+                cursorKind: cursorKind,
+                isDragging: payload.isDragging
             )
             cursorSamples.append(sample)
             lastCursorSampleTime = relativeTime
@@ -522,6 +561,7 @@ private struct MouseEventPayload: Sendable {
     var kind: Kind
     var button: MouseButton?
     var cursorKind: CursorKind?
+    var isDragging: Bool?
 
     init(
         uptime: TimeInterval,
@@ -529,7 +569,8 @@ private struct MouseEventPayload: Sendable {
         y: Double,
         kind: Kind,
         button: MouseButton?,
-        cursorKind: CursorKind? = nil
+        cursorKind: CursorKind? = nil,
+        isDragging: Bool? = nil
     ) {
         self.uptime = uptime
         self.x = x
@@ -537,6 +578,7 @@ private struct MouseEventPayload: Sendable {
         self.kind = kind
         self.button = button
         self.cursorKind = cursorKind
+        self.isDragging = isDragging
     }
 
     init?(event: NSEvent) {
@@ -544,21 +586,34 @@ private struct MouseEventPayload: Sendable {
             return nil
         }
 
-        uptime = ProcessInfo.processInfo.systemUptime
+        guard let timestamp = CaptureEventTimestamp.resolve(
+            nativeUptime: event.timestamp,
+            receiptUptime: ProcessInfo.processInfo.systemUptime
+        ) else { return nil }
+        uptime = timestamp
         x = location.x
         y = location.y
         cursorKind = nil
+        // Read at event capture, not later on the main-actor delivery queue.
+        isDragging = NSEvent.pressedMouseButtons != 0
 
         switch event.type {
         case .leftMouseDown:
+            isDragging = true
             kind = .mouseDown
             button = .left
         case .rightMouseDown:
+            isDragging = true
             kind = .mouseDown
             button = .right
         case .otherMouseDown:
+            isDragging = true
             kind = .mouseDown
             button = .other
+        case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            isDragging = true
+            kind = .movement
+            button = nil
         default:
             kind = .movement
             button = nil

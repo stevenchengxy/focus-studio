@@ -22,12 +22,21 @@ final class StudioModel: ObservableObject {
         case editor
     }
 
-    @Published var destination: Destination = .library
+    @Published var destination: Destination = .library {
+        didSet { if destination != .editor, selectedEditorZoomID != nil { selectedEditorZoomID = nil } }
+    }
     @Published var projects: [RecordingProject] = []
     @Published private(set) var globalMediaAssets: [DemoMediaAsset] = []
     @Published var activeProject: RecordingProject? {
-        didSet { assistantAssetsLocator.update(sourceVideoPath: activeProject?.sourceVideoPath) }
+        didSet {
+            assistantAssetsLocator.update(sourceVideoPath: activeProject?.sourceVideoPath)
+            if let id = selectedEditorZoomID,
+               oldValue?.id != activeProject?.id || activeProject?.zoomSegments.contains(where: { $0.id == id }) != true {
+                selectedEditorZoomID = nil
+            }
+        }
     }
+    @Published private(set) var selectedEditorZoomID: UUID?
     /// Carries the playhead across the first clip edit, which opens a separate
     /// editable copy and consequently recreates the editor view.
     var pendingEditorVideoEditResume: (time: Double, clipID: UUID?)?
@@ -102,6 +111,9 @@ final class StudioModel: ObservableObject {
     let codexAssistant = CodexDirectorService()
     /// LLM provider keys and the default text model for every AI feature.
     let aiGateway = AIGatewayStore()
+    /// Retains legacy account credentials and export recovery; product exports are free and local.
+    let subscription = NativeSubscriptionStore()
+    private let exportAuthorizationProvider: (any ExportAuthorizing)?
     /// The one assistant conversation for the whole app, created on first use.
     /// Its context follows whatever project is open; see ``AIAssistantContext``.
     private(set) lazy var assistantSession: AIAssistantSession = makeAssistantSession()
@@ -185,7 +197,8 @@ final class StudioModel: ObservableObject {
         recordingClock: RecordingClock = .system,
         assistantCompletion: (any TextCompletionProviding)? = nil,
         assistantHistoryURL: URL? = nil,
-        microphoneAccess: MicrophoneAccessController? = nil
+        microphoneAccess: MicrophoneAccessController? = nil,
+        exportAuthorization: (any ExportAuthorizing)? = nil
     ) {
         self.store = store
         globalMediaStore = GlobalMediaLibraryStore(
@@ -206,6 +219,7 @@ final class StudioModel: ObservableObject {
         self.inputMonitoringAccess = inputMonitoringAccess
         self.screenCaptureAccess = screenCaptureAccess
         self.finishCapture = finishCapture
+        self.exportAuthorizationProvider = exportAuthorization ?? (ProductAccessPolicy.requiresExportAccount ? subscription.client : nil)
         refreshInteractionTrackingPermission()
         // A capture can fail by itself (the stream stops, the window closes):
         // its attempt then ends as failed, without waiting for Finish or Cancel,
@@ -218,6 +232,9 @@ final class StudioModel: ObservableObject {
                 self?.endRecordingAttempt(nil, .failed(message))
                 self?.handleCaptureStateChange(state)
             }
+        }
+        captureEngine.onUserStopped = { [weak self] in
+            Task { @MainActor in await self?.stopRecording() }
         }
     }
 
@@ -404,6 +421,18 @@ final class StudioModel: ObservableObject {
             projectsDirectory: store.projectsDirectory,
             app: self
         )
+        context.exportAuthorization = exportAuthorizationProvider
+        context.speechConfiguration = { [weak self] in
+            guard let self else { throw AIToolError.noProject }
+            return try self.aiGateway.resolvedSpeechConfiguration()
+        }
+        context.speechAPIKey = { [weak self] provider in
+            guard let self else { throw AIToolError.noProject }
+            return try self.aiGateway.resolvedSpeechAPIKey(provider: provider)
+        }
+        context.confirmSpeechGeneration = { summary in
+            await SpeechGenerationConsent.ask(summary: summary)
+        }
         context.preferredVideoModelID = { [weak self] in self?.aiGateway.preferredVideoModelID }
         context.geminiVideoAPIKey = { [weak self] in
             guard let self, self.aiGateway.configuration(for: .googleGemini).isEnabled else { return nil }
@@ -626,7 +655,8 @@ final class StudioModel: ObservableObject {
     }
 
     func showRecorder() async {
-        guard !isManagingProjects else { return }
+        guard !isManagingProjects, !captureEngine.isRecording, !isFinishingRecording,
+              !isWaitingForMicrophoneAccess, !isSelectingArea else { return }
         cancelRecordingCountdown()
         destination = .recorder
         busy("Finding screens and windows…")
@@ -1132,6 +1162,10 @@ final class StudioModel: ObservableObject {
             inputWarning = captureEngine.eventCaptureWarning
             recordingDidStart(attemptID, startUptime: startUptime)
             destination = .recording
+            if captureEngine.wasStoppedByUser {
+                await stopRecording()
+                return
+            }
             RecordingControlPanelCoordinator.shared.show(model: self)
         } catch {
             if recordingAttemptID != attemptID || Task.isCancelled {
@@ -1362,6 +1396,7 @@ final class StudioModel: ObservableObject {
             show(error)
         }
         syncRecordingIntervals()
+        if captureEngine.wasStoppedByUser { await stopRecording() }
     }
 
     /// Copies the capture's active intervals into the live attempt after a
@@ -1595,6 +1630,7 @@ final class StudioModel: ObservableObject {
         defer { isBusy = false }
         let working = try await store.createVideoEditingCopy(from: source, edited: edited, title: title)
         var baseline = source
+        baseline.materializeRegionEffectClipIdentity()
         baseline.id = working.id
         baseline.title = working.title
         baseline.createdAt = working.createdAt
@@ -1693,6 +1729,7 @@ final class StudioModel: ObservableObject {
         let working = try await store.createVideoEditingCopy(from: source, edited: source, title: title,
                                                              importedMedia: inspected)
         var baseline = source
+        baseline.materializeRegionEffectClipIdentity()
         baseline.id = working.id
         baseline.title = working.title
         baseline.createdAt = working.createdAt
@@ -1916,6 +1953,26 @@ final class StudioModel: ObservableObject {
             destination = .director
             show(error)
         }
+    }
+
+    func chooseVoiceover(for project: RecordingProject) async -> VoiceoverClip? {
+        let panel = NSOpenPanel()
+        panel.title = L10n.tr("Import voiceover")
+        panel.allowedContentTypes = [.audio]; panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        do { return try await store.importVoiceover(from: url, for: project) }
+        catch { show(error); return nil }
+    }
+
+    func importVoiceover(from url: URL, projectID: UUID) async throws -> VoiceoverClip {
+        if let blocker = automationBlocker { throw blocker.failure }
+        guard let project = project(id: projectID) else { throw ProjectStore.StoreError.projectNotFound }
+        return try await store.importVoiceover(from: url, for: project)
+    }
+
+    func discardImportedVoiceovers(_ clips: [VoiceoverClip], projectID: UUID) async {
+        guard let project = project(id: projectID) else { return }
+        await store.discardImportedVoiceovers(clips, for: project)
     }
 
     func importBackgroundMusic(for project: RecordingProject) async -> String? {
@@ -2334,6 +2391,21 @@ final class StudioModel: ObservableObject {
         )
     }
 
+    /// Shared by the timeline and zoom inspector. A disappearing editor can
+    /// still deliver a selection change after another project opens.
+    func editorZoomSelection(for projectID: UUID) -> Binding<UUID?> {
+        Binding(
+            get: { self.openProjectID == projectID ? self.selectedEditorZoomID : nil },
+            set: { id in
+                guard self.openProjectID == projectID else { return }
+                let selected = id.flatMap { candidate in
+                    self.activeProject?.zoomSegments.contains { $0.id == candidate } == true ? candidate : nil
+                }
+                if self.selectedEditorZoomID != selected { self.selectedEditorZoomID = selected }
+            }
+        )
+    }
+
     /// Returns false, changing nothing, when the write is dropped.
     @discardableResult
     func updateActiveProject(_ project: RecordingProject) -> Bool {
@@ -2344,6 +2416,7 @@ final class StudioModel: ObservableObject {
            previous.title != project.title
             || previous.settings != project.settings
             || previous.zoomSegments != project.zoomSegments
+            || previous.regionEffects != project.regionEffects
             || previous.chapters != project.chapters
             || previous.videoClips != project.videoClips
             || previous.videoTransitions != project.videoTransitions
@@ -2398,7 +2471,9 @@ final class StudioModel: ObservableObject {
     func exportFromEditor(_ project: RecordingProject, to url: URL) async throws -> VideoExportResult {
         isExportingFromEditor = true
         defer { isExportingFromEditor = false }
-        return try await ProjectVideoRenderer.export(project: project, to: url)
+        return try await EntitledExport.run(authorizer: exportAuthorizationProvider, projectID: project.id.uuidString, outputURL: url) { commit in
+            try await ProjectVideoRenderer.export(project: project, to: url, beforePublish: commit)
+        }
     }
 
     func closeEditor() {

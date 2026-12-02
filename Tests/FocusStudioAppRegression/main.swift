@@ -6,6 +6,14 @@ import SwiftUI
 struct AppRegression {
     @MainActor
     static func main() async throws {
+        try await NativeCommunityRegression.run()
+        try await NativeCommunityConnectionRegression.run()
+        if CommandLine.arguments.contains("--native-community-only") { return }
+        try await NativeSubscriptionRegression.run()
+        if CommandLine.arguments.contains("--native-subscription-only") { return }
+        setenv("FOCUS_STUDIO_IMPORT_ARK_ENV", "0", 1)
+        try await VoiceoverRegression.run()
+        if CommandLine.arguments.contains("--voiceover-only") { return }
         // Never touch the real ark.env, secrets.json or the network from a
         // test: the ControlServer and MCP end-to-end fixtures run
         // StudioModel.bootstrap(), which would import an Ark key otherwise.
@@ -133,11 +141,14 @@ struct AppRegression {
         EditorPlaybackRegression.run()
         try await ProjectLibraryRegression.run()
         try await DemoEditingRegression.run()
+        try await BackgroundRenderingRegression.run()
         try await GlobalMediaLibraryRegression.run()
         try await AssistantTranscriptScrollRegression.run()
         try await RecordingLifecycleRegression.run()
+        CaptureStopPolicyRegression.run()
         try await AssistantControlRegression.run()
         try await DemoPagePreparationRegression.run()
+        try await RecordingWindowFocusRegression.run()
         try await RecordedTextInputRegression.run()
         try await RecordingSessionRegression.run()
         try await RecordingActionRegression.run()

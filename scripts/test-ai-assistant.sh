@@ -30,6 +30,7 @@ swiftc -parse-as-library -g \
   Sources/FocusStudioAutomation/Localization.swift \
   Sources/FocusStudioAutomation/AIJSONValue.swift \
   Sources/FocusStudioAutomation/AIAssistantModels.swift \
+  Sources/FocusStudioAutomation/ExportEntitlements.swift \
   Sources/FocusStudioAutomation/CodexRecordingPlan.swift \
   Sources/FocusStudioAutomation/ArkMediaClient.swift \
   Sources/FocusStudioAutomation/VeoMediaClient.swift \
@@ -41,6 +42,10 @@ swiftc -parse-as-library -g \
   Sources/FocusStudioAutomation/DemoPageTool.swift \
   Sources/FocusStudioAutomation/DemoEditingTools.swift \
   Sources/FocusStudioAutomation/TimelineEditingTools.swift \
+  Sources/FocusStudioAutomation/RegionEffectTools.swift \
+  Sources/FocusStudioAutomation/VoiceoverTools.swift \
+  Sources/FocusStudioAutomation/SpeechGeneration.swift \
+  Sources/FocusStudioAutomation/SpeechTools.swift \
   Sources/FocusStudioAutomation/MediaLibraryTools.swift \
   Sources/FocusStudioAutomation/AIProjectReport.swift \
   Sources/FocusStudioAutomation/AIAutomationTools.swift \
@@ -59,6 +64,10 @@ swiftc -parse-as-library -g \
   Tests/AIAssistantTests/DemoPageTests.swift \
   Tests/AIAssistantTests/DemoEditingTests.swift \
   Tests/AIAssistantTests/TimelineEditingTests.swift \
+  Tests/AIAssistantTests/RegionEffectToolsTests.swift \
+  Tests/AIAssistantTests/VoiceoverToolsTests.swift \
+  Tests/AIAssistantTests/SpeechToolsTests.swift \
+  Tests/AIAssistantTests/ExportEntitlementTests.swift \
   Tests/AIAssistantTests/MediaLibraryToolsTests.swift \
   Tests/AIAssistantTests/VideoTimelineTests.swift \
   Tests/AIAssistantTests/VeoProviderTests.swift \

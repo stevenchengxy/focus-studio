@@ -14,17 +14,16 @@ struct CodexDirectorView: View {
 struct AssistantWorkspaceView: View {
     @ObservedObject var model: StudioModel
     @ObservedObject var session: AIAssistantSession
-    @ObservedObject var director: CodexDirectorService
     @ObservedObject var execution: CodexDirectorService
     @ObservedObject private var coordinator: AssistantDemoController
     var onClose: (() -> Void)?
     var openSettings: (() -> Void)?
-    @State private var showsConnectionSettings = false
+    @Environment(\.openSettings) private var openAppSettings
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(model: StudioModel, onClose: (() -> Void)? = nil, openSettings: (() -> Void)? = nil) {
         self.model = model
         self.session = model.assistantSession
-        self.director = model.codexDirector
         self.execution = model.codexAssistant
         self.coordinator = model.assistantDemo
         self.onClose = onClose
@@ -33,17 +32,9 @@ struct AssistantWorkspaceView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            Divider().overlay(StudioTheme.line)
-            HStack(spacing: 8) {
-                Image(systemName: "viewfinder").foregroundStyle(StudioTheme.purple)
-                Text("Send a website and a goal. Review one task, then Codex operates and records it.")
-                    .font(.system(size: 12)).foregroundStyle(StudioTheme.secondaryText)
-                Spacer(minLength: 0)
-            }.padding(.horizontal, 22).padding(.vertical, 12)
             if let error = coordinator.error {
                 HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "exclamationmark.circle").foregroundStyle(StudioTheme.yellow)
+                    Image(systemName: "exclamationmark.circle").foregroundStyle(StudioTheme.warning)
                     VStack(alignment: .leading, spacing: 5) {
                         Text("The assistant could not complete this operation.")
                             .font(.system(size: 12, weight: .medium))
@@ -51,81 +42,60 @@ struct AssistantWorkspaceView: View {
                             .font(.caption).foregroundStyle(StudioTheme.secondaryText)
                     }
                     Spacer(minLength: 0)
-                    Button("Connection settings") { showsConnectionSettings = true }.buttonStyle(.link)
+                    Button("Connection settings") { showConnectionSettings() }.buttonStyle(.link)
                     Button { coordinator.error = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain)
                         .accessibilityLabel("Dismiss")
                 }.padding(14).background(StudioTheme.yellow.opacity(0.07))
+                    .transition(.opacity)
             }
             AIAssistantPanel(session: session, gateway: model.aiGateway, modelLabel: model.assistantModelLabel,
-                             openSettings: openSettings, showsPlan: false,
-                             showsHeader: false,
+                             onClose: onClose, openSettings: openSettings, showsPlan: false,
                              onSubmit: { text, attachments in await coordinator.send(text, attachments: attachments) },
                              openDemoVideo: coordinator.openVideo,
-                             hasEditableProject: model.activeProject != nil)
+                             hasEditableProject: model.activeProject != nil,
+                             headerAccessory: AnyView(connectionControls))
         }
         .background(StudioTheme.window).foregroundStyle(StudioTheme.text)
-        .sheet(isPresented: $showsConnectionSettings) {
-            AppLocalizedView { AssistantConnectionSettingsView(director: director, assistant: execution) }
-        }
+        .animation(reduceMotion ? nil : StudioMotion.fade, value: coordinator.error != nil)
     }
 
-    private var header: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "sparkles").font(.system(size: 18, weight: .medium))
-                .foregroundStyle(StudioTheme.purple)
-                .frame(width: 38, height: 38).background(StudioTheme.purple.opacity(0.12), in: RoundedRectangle(cornerRadius: 11))
-            VStack(alignment: .leading, spacing: 4) {
-                Text("AI Assistant").font(.system(size: 15, weight: .semibold))
-                Text("One conversation, from walkthrough to finished video.")
-                    .font(.caption).foregroundStyle(StudioTheme.secondaryText)
-            }
-            Spacer(minLength: 8)
+    private var connectionControls: some View {
+        HStack(spacing: 4) {
             if coordinator.isConnecting {
-                ProgressView().controlSize(.small)
-                Text("Connecting…").font(.caption).foregroundStyle(StudioTheme.secondaryText)
+                ProgressView().controlSize(.mini)
+                    .help("Connecting…")
+                    .accessibilityLabel("Connecting…")
             } else if coordinator.isConnected {
-                Label("Codex connected", systemImage: "checkmark.circle.fill")
-                    .font(.caption).foregroundStyle(.green)
-                    .help("Connection is ready. Page visibility and operation are checked before recording.")
+                Button { showConnectionSettings() } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                        Text(verbatim: "Codex").foregroundStyle(StudioTheme.secondaryText)
+                    }
+                    .font(.system(size: 11, weight: .medium))
                     .accessibilityIdentifier("assistant.connectionStatus")
+                }
+                .buttonStyle(AssistantControlButtonStyle())
+                .disabled(session.isRunning)
+                .help("Codex connected · Connection settings")
+                .accessibilityLabel("Codex connected · Connection settings")
+                .accessibilityIdentifier("assistant.connection")
             } else {
                 Button { Task { _ = await coordinator.connect() } } label: { Text("Connect Codex") }
-                    .buttonStyle(.bordered).disabled(session.isRunning)
+                    .font(.system(size: 11, weight: .medium))
+                    .buttonStyle(AssistantControlButtonStyle())
+                    .disabled(session.isRunning)
                     .accessibilityIdentifier("assistant.connectCodex")
             }
-            Button { showsConnectionSettings = true } label: { Label("Connection settings", systemImage: "gearshape").labelStyle(.iconOnly) }
-                .buttonStyle(IconButtonStyle()).help("Connection settings")
-                .disabled(session.isRunning || coordinator.isConnecting).accessibilityIdentifier("assistant.connection")
-            if let onClose {
-                Button(action: onClose) { Label("Close", systemImage: "xmark").labelStyle(.iconOnly) }
-                    .buttonStyle(IconButtonStyle()).help("Close").accessibilityIdentifier("assistant.close")
-            }
-        }.padding(.horizontal, 22).padding(.vertical, 16).background(StudioTheme.panel)
+            StudioSettingsButton(accessibilityIdentifier: "assistant.settings")
+        }
+        .animation(reduceMotion ? nil : StudioMotion.fade, value: coordinator.isConnecting)
+        .animation(reduceMotion ? nil : StudioMotion.fade, value: coordinator.isConnected)
     }
-}
 
-private struct AssistantConnectionSettingsView: View {
-    @ObservedObject var director: CodexDirectorService
-    @ObservedObject var assistant: CodexDirectorService
-    @Environment(\.dismiss) private var dismiss
-    private let services = AppServices.shared
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("Connection settings").font(.headline)
-                Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
-            }.padding(.horizontal, 20).padding(.vertical, 12)
-            Divider()
-            TabView {
-                CodexConnectionSettingsView(director: assistant,
-                                            mirrorPreferencesTo: director,
-                                            showsDoneButton: false)
-                    .tabItem { Label("Codex account", systemImage: "sparkles") }
-                AutomationSettingsView(access: services.accessStore, connector: services.connector, server: services.controlServer)
-                    .tabItem { Label("Control from external Codex", systemImage: "desktopcomputer") }
-            }.padding(12)
-        }.frame(width: 660, height: 780).background(StudioTheme.panel)
+    private func showConnectionSettings() {
+        AppSettingsNavigation.shared.selection = .codex
+        openAppSettings()
     }
 }
 

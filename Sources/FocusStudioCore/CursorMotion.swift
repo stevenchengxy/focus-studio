@@ -6,11 +6,11 @@ import Foundation
 /// rendered pointer follows a dense, zero-phase smoothed path that is pinned
 /// to every click position at the click time, so the arrow still lands exactly
 /// where the click ring appears. Cursor shape changes (arrow ↔ I-beam) are
-/// exposed as a short cross-fade instead of a one-frame swap.
+/// confirmed briefly before switching, without overlapping pointer artwork.
 public enum CursorMotion {
     /// Dense path sample rate in Hz.
     public static let pathSampleRate = 120.0
-    /// Seconds over which a cursor shape change cross-fades.
+    /// Legacy transition argument; stable shapes confirm within 80 ms.
     public static let kindFadeDuration = 0.14
 
     /// Gaussian smoothing width in seconds for a smoothing style.
@@ -23,90 +23,245 @@ public enum CursorMotion {
         }
     }
 
-    /// Resamples `samples` at `pathSampleRate`, smooths both axes with a
-    /// zero-phase Gaussian of width `sigma`, and blends the result back onto
-    /// each click position inside a short window so clicks stay exact.
+    /// Finish observed movement without rewriting the recording. A long input
+    /// gap is a hold, not evidence of a slow sweep. Within each continuous span,
+    /// actions and genuine pauses divide free travel from protected dragging.
     public static func smoothedPath(
         samples: [CursorSample],
         clicks: [ClickEvent],
         sigma: Double
     ) -> [CursorSample] {
-        let sorted = samples
-            .filter { $0.time.isFinite && $0.x.isFinite && $0.y.isFinite }
-            .sorted { $0.time < $1.time }
-        guard sorted.count > 1, sigma > 0, sigma.isFinite else { return sorted }
-        let start = sorted[0].time
-        let end = sorted[sorted.count - 1].time
-        guard end > start else { return sorted }
-        let step = 1 / pathSampleRate
-        let count = Int(((end - start) / step).rounded(.up)) + 1
-        var times = [Double](repeating: 0, count: count)
-        var xs = [Double](repeating: 0, count: count)
-        var ys = [Double](repeating: 0, count: count)
-        var kindIndex = 0
-        var kinds = [CursorKind](repeating: sorted[0].cursorKind, count: count)
-        for index in 0..<count {
-            let time = min(end, start + Double(index) * step)
-            times[index] = time
-            let sample = TimelineMath.cursorPosition(at: time, samples: sorted) ?? sorted[0]
-            xs[index] = sample.x
-            ys[index] = sample.y
-            while kindIndex + 1 < sorted.count, sorted[kindIndex + 1].time <= time { kindIndex += 1 }
-            kinds[index] = sorted[kindIndex].cursorKind
+        let ordered = samples.filter { $0.time.isFinite && $0.x.isFinite && $0.y.isFinite }
+            .enumerated().sorted { $0.element.time == $1.element.time ? $0.offset < $1.offset : $0.element.time < $1.element.time }
+            .map(\.element)
+        guard ordered.count > 1, sigma > 0, sigma.isFinite else { return ordered }
+        var byTime: [Double: CursorSample] = [:]
+        for sample in ordered { byTime[sample.time] = sample }
+        let start = ordered[0].time, end = ordered[ordered.count - 1].time
+        let validClicks = clicks.filter {
+            $0.time.isFinite && $0.x.isFinite && $0.y.isFinite && $0.time >= start && $0.time <= end
         }
-        let radius = max(1, Int((3 * sigma / step).rounded()))
-        let kernel = (-radius...radius).map { exp(-0.5 * pow(Double($0) * step / sigma, 2)) }
-        let kernelSum = kernel.reduce(0, +)
-        func convolve(_ values: [Double]) -> [Double] {
-            var result = values
-            for index in values.indices {
-                var accumulator = 0.0
-                for (offset, weight) in zip(-radius...radius, kernel) {
-                    let sampleIndex = min(values.count - 1, max(0, index + offset))
-                    accumulator += values[sampleIndex] * weight
-                }
-                result[index] = accumulator / kernelSum
+        let original = byTime.values.sorted { $0.time < $1.time }
+        for click in validClicks {
+            var anchor = TimelineMath.cursorPosition(at: click.time, samples: original) ?? ordered[0]
+            anchor.time = click.time
+            anchor.x = click.x.clamped(to: 0...1)
+            anchor.y = click.y.clamped(to: 0...1)
+            byTime[click.time] = anchor
+        }
+        let sorted = byTime.values.sorted { $0.time < $1.time }
+        let clickTimes = Set(validClicks.map(\.time))
+        var result: [CursorSample] = []
+        var lower = 0
+        for upper in 1...sorted.count {
+            guard upper == sorted.count || sorted[upper].time - sorted[upper - 1].time > 0.25 else { continue }
+            let span = Array(sorted[lower..<upper])
+            if var hold = result.last, let next = span.first, next.time - hold.time > 0.000_002 {
+                // The renderer interpolates the finished path again. An explicit
+                // hold at the far end of a gap prevents it inventing motion there.
+                hold.time = next.time - 0.000_001
+                result.append(hold)
             }
-            return result
+            result += finishContinuousSpan(span, clickTimes: clickTimes, sigma: min(sigma, 0.25))
+            lower = upper
         }
-        var smoothX = convolve(xs)
-        var smoothY = convolve(ys)
-        // Pin the path to every click: shift the neighbourhood by the residual
-        // at the click time with a smootherStep falloff, keeping C1 continuity.
-        let window = max(0.12, 3 * sigma)
-        for click in clicks where click.time.isFinite && click.x.isFinite && click.y.isFinite {
-            guard click.time >= start - window, click.time <= end + window else { continue }
-            let clampedTime = min(end, max(start, click.time))
-            let position = (clampedTime - start) / step
-            let lower = min(count - 1, max(0, Int(position.rounded(.down))))
-            let upper = min(count - 1, lower + 1)
-            let fraction = position - Double(lower)
-            let pathX = smoothX[lower] + (smoothX[upper] - smoothX[lower]) * fraction
-            let pathY = smoothY[lower] + (smoothY[upper] - smoothY[lower]) * fraction
-            let residualX = click.x - pathX
-            let residualY = click.y - pathY
-            guard abs(residualX) > 1e-9 || abs(residualY) > 1e-9 else { continue }
-            let firstIndex = max(0, Int(((click.time - window - start) / step).rounded(.down)))
-            let lastIndex = min(count - 1, Int(((click.time + window - start) / step).rounded(.up)))
-            guard firstIndex <= lastIndex else { continue }
-            for index in firstIndex...lastIndex {
-                let weight = 1 - TimelineMath.smootherStep(abs(times[index] - click.time) / window)
-                smoothX[index] += residualX * weight
-                smoothY[index] += residualY * weight
-            }
-        }
-        return (0..<count).map { index in
-            CursorSample(
-                time: times[index],
-                x: smoothX[index].clamped(to: 0...1),
-                y: smoothY[index].clamped(to: 0...1),
-                cursorKind: kinds[index]
-            )
-        }
+        return result
     }
 
-    /// The shape cross-fade in effect at `time`. `progress` is 1 once the
-    /// current shape has fully appeared (or when it never changed).
+    private struct Dwell {
+        var start: Double
+        var end: Double
+        var x: Double
+        var y: Double
+    }
+
+    /// A fixed spatial cluster with no sustained direction. Unlike overlapping
+    /// sliding windows, this cannot grow into an indefinitely drifting "pause".
+    /// A trend check also protects deliberate slow movement within a small area.
+    private static func stationaryDwells(_ samples: [CursorSample]) -> [Dwell] {
+        guard samples.count > 2 else { return [] }
+        let radius = 0.003
+        var result: [Dwell] = []
+        var lower = 0
+        while lower + 1 < samples.count {
+            let first = samples[lower]
+            guard first.isDragging == false else { lower += 1; continue }
+            var upper = lower
+            var xmin = first.x, xmax = first.x, ymin = first.y, ymax = first.y
+            var travel = 0.0
+            // Bound the search even for unusually dense imported metadata.
+            while upper + 1 < samples.count && upper - lower < 256 {
+                let next = samples[upper + 1]
+                guard next.isDragging == false, next.cursorKind == first.cursorKind,
+                      next.time - first.time <= 2,
+                      hypot(max(xmax, next.x) - min(xmin, next.x), max(ymax, next.y) - min(ymin, next.y)) <= radius * 2 else { break }
+                travel += hypot(next.x - samples[upper].x, next.y - samples[upper].y)
+                upper += 1
+                xmin = min(xmin, next.x); xmax = max(xmax, next.x)
+                ymin = min(ymin, next.y); ymax = max(ymax, next.y)
+            }
+            // The first step arriving at/leaving a stop may still fit the small
+            // spatial box. Do not let that edge turn a true pause into apparent
+            // monotonic movement (or freeze the first step of the next gesture).
+            var settledLower = lower, settledUpper = upper
+            while settledUpper > settledLower + 1,
+                  hypot(samples[settledLower + 1].x - samples[settledLower].x,
+                        samples[settledLower + 1].y - samples[settledLower].y) > 0.0015 {
+                settledLower += 1
+            }
+            while settledUpper > settledLower + 1,
+                  hypot(samples[settledUpper].x - samples[settledUpper - 1].x,
+                        samples[settledUpper].y - samples[settledUpper - 1].y) > 0.0015 {
+                settledUpper -= 1
+            }
+            let settledFirst = samples[settledLower]
+            let duration = samples[settledUpper].time - settledFirst.time
+            guard duration >= 0.12 else { lower += 1; continue }
+            let values = samples[settledLower...settledUpper]
+            travel = zip(values, values.dropFirst()).reduce(0) { $0 + hypot($1.1.x - $1.0.x, $1.1.y - $1.0.y) }
+            let count = Double(values.count)
+            let meanTime = values.reduce(0) { $0 + $1.time - settledFirst.time } / count
+            let meanX = values.reduce(0) { $0 + $1.x } / count
+            let meanY = values.reduce(0) { $0 + $1.y } / count
+            var variance = 0.0, covarianceX = 0.0, covarianceY = 0.0
+            for point in values {
+                let time = point.time - settledFirst.time - meanTime
+                variance += time * time
+                covarianceX += time * (point.x - meanX)
+                covarianceY += time * (point.y - meanY)
+            }
+            let driftSpeed = hypot(covarianceX, covarianceY) / max(1e-12, variance)
+            let trend = driftSpeed * duration
+            let net = hypot(samples[settledUpper].x - settledFirst.x, samples[settledUpper].y - settledFirst.y)
+            // A monotonic 2 px adjustment is movement, whereas a stationary
+            // cluster containing 2 px hand tremor should settle at one position.
+            guard trend <= 0.0012, driftSpeed <= 0.0015, travel < 0.0001 || net / max(travel, 1e-12) < 0.45 else {
+                lower += 1
+                continue
+            }
+            let dwell = Dwell(start: settledFirst.time, end: samples[settledUpper].time, x: meanX, y: meanY)
+            // Merge only around the FIRST cluster centre, never an evolving one.
+            if var prior = result.last, dwell.start - prior.end <= 1 / pathSampleRate + 1e-9,
+               values.allSatisfy({ hypot($0.x - prior.x, $0.y - prior.y) <= radius }) {
+                prior.end = dwell.end
+                result[result.count - 1] = prior
+            } else { result.append(dwell) }
+            lower = settledUpper + 1
+        }
+        return result
+    }
+
+    private static func finishContinuousSpan(
+        _ samples: [CursorSample], clickTimes: Set<Double>, sigma: Double
+    ) -> [CursorSample] {
+        guard let first = samples.first, let last = samples.last, last.time > first.time else { return samples }
+        var anchors: [Double: CursorSample] = [first.time: first, last.time: last]
+        var fixedPositions = clickTimes
+        for index in samples.indices {
+            let sample = samples[index]
+            if clickTimes.contains(sample.time)
+                || (index > 0 && (sample.isDragging != samples[index - 1].isDragging
+                    || sample.cursorKind != samples[index - 1].cursorKind)) {
+                anchors[sample.time] = sample
+                fixedPositions.insert(sample.time)
+            }
+        }
+        let actionBoundaries = anchors.keys.sorted()
+        var dwells: [Dwell] = []
+        var sampleIndex = 0
+        for (start, end) in zip(actionBoundaries, actionBoundaries.dropFirst()) {
+            while sampleIndex + 1 < samples.count, samples[sampleIndex + 1].time <= start { sampleIndex += 1 }
+            var upper = sampleIndex
+            while upper + 1 < samples.count, samples[upper + 1].time <= end { upper += 1 }
+            let candidates = stationaryDwells(Array(samples[sampleIndex...upper]))
+            for dwell in candidates {
+                dwells.append(dwell)
+                for time in [dwell.start, dwell.end] {
+                    var point = TimelineMath.cursorPosition(at: time, samples: samples) ?? first
+                    point.time = time
+                    if !fixedPositions.contains(time) { point.x = dwell.x; point.y = dwell.y }
+                    anchors[time] = point
+                }
+            }
+        }
+        let knots = anchors.values.sorted { $0.time < $1.time }
+        var output: [CursorSample] = []
+        var dwellIndex = 0
+        sampleIndex = 0
+        for (a, b) in zip(knots, knots.dropFirst()) {
+            guard b.time > a.time else { continue }
+            while sampleIndex + 1 < samples.count, samples[sampleIndex + 1].time <= a.time { sampleIndex += 1 }
+            var upper = sampleIndex
+            while upper + 1 < samples.count, samples[upper + 1].time < b.time { upper += 1 }
+            let raw = [a] + samples[sampleIndex...upper].filter { $0.time > a.time && $0.time < b.time } + [b]
+            let midpoint = (a.time + b.time) / 2
+            while dwellIndex < dwells.count, dwells[dwellIndex].end < midpoint { dwellIndex += 1 }
+            let dwelling = dwellIndex < dwells.count && dwells[dwellIndex].start <= midpoint && midpoint <= dwells[dwellIndex].end
+            let observed = TimelineMath.cursorPosition(at: midpoint, samples: raw) ?? a
+            let dragging = observed.isDragging == true
+            let distance = hypot(b.x - a.x, b.y - a.y)
+            let duration = b.time - a.time
+            // Only confirmed free-arrow travel is replanned. Shape changes,
+            // pauses, scrolling/unknown metadata and button transitions already
+            // split this interval. Long continuous gestures retain their route;
+            // they are not assumed to be one reposition. Dragging stays verbatim.
+            let glide = !dragging && !dwelling && observed.isDragging == false
+                && observed.cursorKind == .arrow && duration >= 0.12 && duration <= 2.5 && distance >= 0.012
+            if dragging {
+                for point in raw where output.last?.time != point.time { output.append(point) }
+                continue
+            }
+            let count = max(1, Int((duration * pathSampleRate - 1e-9).rounded(.up)))
+            let times = (0...count).map { $0 == count ? b.time : min(b.time, a.time + Double($0) / pathSampleRate) }
+            var path = times.map { time -> CursorSample in
+                var point = TimelineMath.cursorPosition(at: time, samples: raw) ?? a
+                point.time = time
+                if dwelling || glide {
+                    let progress = ((time - a.time) / duration).clamped(to: 0...1)
+                    // Slow, deliberate movements keep their linear pacing; a
+                    // normal reposition gets one ease-in/out for the WHOLE leg.
+                    let phase = glide && distance / duration < 0.05 ? progress : TimelineMath.smootherStep(progress)
+                    point.x = a.x + (b.x - a.x) * phase
+                    point.y = a.y + (b.y - a.y) * phase
+                }
+                return point
+            }
+            if !dwelling && !glide {
+                // Shape is not an instruction to replay hand jitter. Hands and
+                // I-beams receive a lighter filter, with the original shape times.
+                let width = observed.cursorKind == .arrow ? sigma : min(sigma, 0.045)
+                let radius = max(1, Int((3 * width * pathSampleRate).rounded()))
+                let kernel = (-radius...radius).map { exp(-0.5 * pow(Double($0) / pathSampleRate / width, 2)) }
+                let total = kernel.reduce(0, +)
+                let unfiltered = path
+                for index in path.indices {
+                    var x = 0.0, y = 0.0
+                    for (delta, weight) in zip(-radius...radius, kernel) {
+                        let source = unfiltered[min(path.count - 1, max(0, index + delta))]
+                        x += source.x * weight; y += source.y * weight
+                    }
+                    path[index].x = x / total; path[index].y = y / total
+                }
+                let startX = a.x - path[0].x, startY = a.y - path[0].y
+                let endX = b.x - path[path.count - 1].x, endY = b.y - path[path.count - 1].y
+                let reach = min(duration, max(0.12, 3 * width))
+                for index in path.indices {
+                    let left = 1 - TimelineMath.smootherStep((path[index].time - a.time) / reach)
+                    let right = 1 - TimelineMath.smootherStep((b.time - path[index].time) / reach)
+                    path[index].x = (path[index].x + left * startX + right * endX).clamped(to: 0...1)
+                    path[index].y = (path[index].y + left * startY + right * endY).clamped(to: 0...1)
+                }
+            }
+            path[0] = a
+            path[path.count - 1] = b
+            for point in path where output.last?.time != point.time { output.append(point) }
+        }
+        return output
+    }
+
+    /// A confirmed semantic shape, switched without overlapping cursor artwork.
+    /// Restarting a cross-fade during a rapid arrow/hand round trip can otherwise
+    /// flash the old shape at full opacity and appear to move the pointer tip.
     public static func kindTransition(
         at time: Double,
         samples: [CursorSample],
@@ -114,24 +269,31 @@ public enum CursorMotion {
         fadeDuration: Double = kindFadeDuration
     ) -> (from: CursorKind, to: CursorKind, progress: Double) {
         guard let first = samples.first else { return (.arrow, .arrow, 1) }
-        var low = 0
-        var high = changeIndices.count
+        let confirmation = min(0.08, max(0, fadeDuration))
+        var low = 0, high = changeIndices.count
         while low < high {
             let middle = (low + high) / 2
-            if samples[changeIndices[middle]].time <= time { low = middle + 1 } else { high = middle }
+            if samples[changeIndices[middle]].time + confirmation <= time { low = middle + 1 } else { high = middle }
         }
-        guard low > 0 else { return (first.cursorKind, first.cursorKind, 1) }
-        let changeIndex = changeIndices[low - 1]
-        let change = samples[changeIndex]
-        let previous = samples[max(0, changeIndex - 1)].cursorKind
-        guard fadeDuration > 0 else { return (previous, change.cursorKind, 1) }
-        let progress = TimelineMath.smootherStep((time - change.time) / fadeDuration)
-        return (previous, change.cursorKind, progress)
+        let kind = low > 0 ? samples[changeIndices[low - 1]].cursorKind : first.cursorKind
+        return (kind, kind, 1)
     }
 
-    /// Indices of samples whose shape differs from the previous sample.
+    /// Precompute stable changes once during renderer preparation. A brief
+    /// hover over a neighbouring control must not produce a flickering hand.
     public static func kindChangeIndices(_ samples: [CursorSample]) -> [Int] {
-        samples.indices.dropFirst().filter { samples[$0].cursorKind != samples[$0 - 1].cursorKind }
+        guard let first = samples.first else { return [] }
+        let raw = samples.indices.dropFirst().filter { samples[$0].cursorKind != samples[$0 - 1].cursorKind }
+        var result: [Int] = []
+        var stable = first.cursorKind
+        for (position, index) in raw.enumerated() {
+            let followingTime = position + 1 < raw.count ? samples[raw[position + 1]].time : Double.infinity
+            guard followingTime - samples[index].time >= 0.08,
+                  samples[index].cursorKind != stable else { continue }
+            result.append(index)
+            stable = samples[index].cursorKind
+        }
+        return result
     }
 
     /// Second-difference energy of a path: a plain jitter measure for tests.
@@ -147,13 +309,9 @@ public enum CursorMotion {
     }
 }
 
-/// While the camera is zoomed in, the focus tracks the pointer the way a
-/// camera operator would: small moves inside a soft central zone are ignored,
-/// larger moves pull the framing after the pointer, and the pointer is never
-/// allowed past the outer edge of the viewport. The response is a critically
-/// damped spring (no overshoot, a short natural lag), precomputed from the
-/// same data preview and export share and scaled by the zoom envelope so it
-/// vanishes exactly when the camera returns to the overview.
+/// Precomputed viewport framing shared by the player and the exporter. Follow
+/// is expressed in fractions of the visible frame, after sampling the pointer
+/// at the presentation time and applying the recording's source crop.
 public enum CursorFollow {
     public struct Sample: Hashable, Sendable {
         public var time: Double
@@ -167,59 +325,212 @@ public enum CursorFollow {
     }
 
     public static let sampleRate = 60.0
-    /// Fraction of the visible half-size inside which the pointer may roam freely.
-    public static let softZone = 0.62
-    /// Fraction of the visible half-size the pointer is never allowed to leave.
-    public static let hardZone = 0.9
-    /// Seconds for the spring to settle (about 98%) after the pointer stops.
-    public static let response = 0.5
+    /// Distances from the viewport centre, as a fraction of its visible half-width/height.
+    public static let softZone = 0.52
+    public static let hardZone = 0.76
+    /// Spring time constant when settling onto a stationary target.
+    public static let response = 0.052
+
+    /// Decide where to frame independently on each axis. A confirmed pan leaves
+    /// space between the resting pointer and the next trigger. A reversal within
+    /// that space can move the arrow freely while the shot stays put.
+    private struct FramingAxis {
+        var position = 0.0
+        private var target = 0.0
+        private var velocity = 0.0
+        private var direction = 0.0
+        private var lastAdvance = 0.0
+        private var pendingDirection = 0.0
+        private var pendingSince = 0.0
+        private var previousPointer: Double?
+        private var catchingJump = false
+
+        mutating func hold(at value: Double) {
+            self = FramingAxis()
+            position = value
+            target = value
+        }
+
+        mutating func track(_ pointer: Double, half: Double, margin: Double, limit: Double,
+                            bounds: ClosedRange<Double>, time: Double, dt: Double, speed: Double) {
+            target = target.clamped(to: bounds)
+            // A sparse observation can jump more than 10% of the viewport in
+            // a single camera sample. Give it time to persist before treating
+            // it as a new destination, even if it landed off screen.
+            if abs(pointer - position) <= half * limit {
+                catchingJump = false
+            } else if !catchingJump && abs(pointer - (previousPointer ?? position)) > half * 0.20 {
+                catchingJump = true
+                direction = 0
+                pendingDirection = 0
+            }
+            previousPointer = pointer
+
+            // Measure intent against the planned composition, so the same
+            // gesture makes one decision even at a slow user-selected pan speed.
+            let distance = pointer - target
+            let side = distance < 0 ? -1.0 : 1.0
+            if abs(distance) > half * (margin + 0.06) {
+                if pendingDirection != side {
+                    pendingDirection = side
+                    pendingSince = time
+                }
+                let confirmation = abs(distance) >= half * limit ? (catchingJump ? 0.06 : 0) : 0.12
+                if time - pendingSince >= confirmation {
+                    direction = side
+                }
+            } else {
+                pendingDirection = 0
+            }
+            if direction != 0 {
+                let proposal = (pointer - direction * half * margin).clamped(to: bounds)
+                if direction * (proposal - target) > 0 {
+                    target = proposal
+                    lastAdvance = time
+                } else if time - lastAdvance >= 0.10 {
+                    direction = 0
+                }
+            }
+
+            // Integrate a critically damped spring exactly for this sample.
+            // Give travel a gentle lead-in, then converge promptly at rest.
+            let settled = TimelineMath.smootherStep((time - lastAdvance) / 0.25)
+            let response = 0.11 + (CursorFollow.response - 0.11) * settled
+            let omega = (catchingJump ? max(speed, 0.75) : speed) / response
+            let decay = exp(-omega * dt)
+            let error = position - target
+            let slope = velocity + omega * error
+            let spring = target + (error + slope * dt) * decay
+            let eased = spring.clamped(to: min(position, target)...max(position, target))
+            velocity = (velocity - omega * slope * dt) * decay
+            if eased != spring { velocity = 0 }
+
+            let edge = eased.clamped(to: (pointer - half * limit)...(pointer + half * limit))
+            // Blend into the edge constraint and carry that velocity into the
+            // next spring step. A hard projection here kinks a steady sweep.
+            let safe = catchingJump ? eased : eased + (edge - eased) * -expm1(-dt * 72)
+            if safe != eased { velocity = (safe - position) / dt }
+            position = safe.clamped(to: bounds)
+            if position != safe { velocity = 0 }
+        }
+    }
 
     public static func offsets(
         duration: Double,
         segments: [ZoomSegment],
         settings: ProjectSettings,
         cursor: [CursorSample],
-        strength: Double
+        strength: Double,
+        sourceCrop: SourceCropInsets = SourceCropInsets(),
+        discontinuities: [Double] = [],
+        cursorIsAvailable: ((Double) -> Bool)? = nil
     ) -> [Sample] {
-        let strength = strength.isFinite ? strength.clamped(to: 0...1) : 0
-        guard strength > 0, duration.isFinite, duration > 0, cursor.count > 1,
-              segments.contains(where: { $0.isEnabled }) else { return [] }
-        let step = 1 / sampleRate
-        let count = Int((duration / step).rounded(.up)) + 1
-        let omega = 5.8 / response
-        var positionX = 0.0, positionY = 0.0
-        var velocityX = 0.0, velocityY = 0.0
-        var result: [Sample] = []
-        result.reserveCapacity(count)
-        for index in 0..<count {
-            let time = min(duration, Double(index) * step)
-            var desiredX = 0.0, desiredY = 0.0
-            var progress = 0.0
-            let zoom = TimelineMath.zoomState(at: time, segments: segments, settings: settings)
-            if zoom.scale > 1.001, let pointer = TimelineMath.cursorPosition(at: time, samples: cursor) {
-                let half = 0.5 / zoom.scale
-                desiredX = desiredOffset(pointer.x - zoom.centerX, half: half)
-                desiredY = desiredOffset(pointer.y - zoom.centerY, half: half)
-                progress = zoom.progress
-            }
-            // Critically damped spring, semi-implicit Euler (stable at 60 Hz).
-            velocityX += (omega * omega * (desiredX - positionX) - 2 * omega * velocityX) * step
-            velocityY += (omega * omega * (desiredY - positionY) - 2 * omega * velocityY) * step
-            positionX += velocityX * step
-            positionY += velocityY * step
-            result.append(Sample(time: time, dx: positionX * strength * progress, dy: positionY * strength * progress))
-        }
-        return result
+        offsets(from: 0, through: duration, segments: segments, settings: settings, cursor: cursor,
+                strength: strength, sourceCrop: sourceCrop, discontinuities: discontinuities,
+                cursorIsAvailable: cursorIsAvailable)
     }
 
-    /// Soft zone: the pull grows smoothly with distance; hard zone: whatever
-    /// is needed to keep the pointer inside the outer 90% of the viewport.
-    static func desiredOffset(_ delta: Double, half: Double) -> Double {
-        guard half > 0, delta.isFinite else { return 0 }
-        let soft = delta * TimelineMath.smootherStep(abs(delta) / (half * softZone))
-        let limit = half * hardZone
-        let hard = abs(delta) > limit ? delta - (delta < 0 ? -limit : limit) : 0
-        return abs(hard) > abs(soft) ? hard : soft
+    /// Simulate a fresh camera for one shot while evaluating authored zooms
+    /// and pointer samples on the same presentation clock as the renderer.
+    static func offsets(
+        from start: Double, through end: Double,
+        segments: [ZoomSegment], settings: ProjectSettings, cursor: [CursorSample],
+        strength: Double, sourceCrop: SourceCropInsets,
+        discontinuities: [Double] = [], cursorIsAvailable: ((Double) -> Bool)? = nil
+    ) -> [Sample] {
+        let strength = strength.isFinite ? strength.clamped(to: 0...1) : 0
+        let cues = segments.filter { $0.isEnabled && $0.start.isFinite && $0.end.isFinite }
+            .sorted { $0.start < $1.start }
+        guard strength > 0, start.isFinite, end.isFinite, end > start, !cursor.isEmpty, !cues.isEmpty else { return [] }
+
+        let cuts = discontinuities.filter { $0.isFinite && $0 >= 0 }.sorted()
+        // Exact shot edges plus the original 60 Hz grid, including for cuts
+        // between ticks. A fractional cut must not re-time every later frame.
+        let firstInteriorFrame = Int((start * sampleRate + 1e-9).rounded(.down)) + 1
+        let endFrame = Int((end * sampleRate - 1e-9).rounded(.up))
+        let count = 2 + max(0, endFrame - firstInteriorFrame)
+        let margin = softZone + (1 - strength) * 0.24
+        let limit = hardZone + (1 - strength) * 0.16
+        // Below the default follow strength the user can deliberately keep
+        // more of the authored framing. The default gets full travel at the
+        // edges; stronger settings start panning closer to the centre.
+        let travel = min(1, strength / ProjectSettings.defaultZoomFollowsCursor)
+        var x = FramingAxis(), y = FramingAxis()
+        var previous = ZoomState()
+        var startPointer: CGPoint?
+        var movedDuringTransition = false
+        var followSince: Double?
+        var nextCut = 0, nextCue = 0
+        var active: [ZoomSegment] = []
+        var result: [Sample] = []
+        result.reserveCapacity(count)
+        var previousTime = start
+        for index in 0..<count {
+            let time: Double
+            if index == 0 { time = start }
+            else if index == count - 1 { time = end }
+            else { time = Double(firstInteriorFrame + index - 1) / sampleRate }
+            let dt = time - previousTime
+            previousTime = time
+            while nextCue < cues.count, cues[nextCue].start <= time {
+                active.append(cues[nextCue])
+                nextCue += 1
+            }
+            active.removeAll { $0.end < time }
+            let (zoom, followSpeed) = TimelineMath.evaluatedZoom(at: time, segments: active, settings: settings)
+            let crossedCut = nextCut < cuts.count && cuts[nextCut] <= time
+            while nextCut < cuts.count, cuts[nextCut] <= time { nextCut += 1 }
+            let available = cursorIsAvailable?(time) ?? true
+            if crossedCut || !available || zoom.scale <= 1.001 {
+                x = FramingAxis(); y = FramingAxis(); startPointer = nil; movedDuringTransition = false; followSince = nil
+            }
+            if available && zoom.scale > 1.001 && !crossedCut {
+                let half = 0.5 / zoom.scale
+                let xBounds = (half - zoom.centerX)...(1 - half - zoom.centerX)
+                let yBounds = (half - zoom.centerY)...(1 - half - zoom.centerY)
+                let sampled = TimelineMath.cursorPosition(at: time, samples: cursor, interpolate: settings.cursorAnimation != .none)
+                let pointer = sampled.flatMap { sourceCrop.croppedPoint(x: $0.x, y: $0.y) }
+                let transitioning = zoom.progress < 0.999
+                    || abs(zoom.centerX - previous.centerX) + abs(zoom.centerY - previous.centerY) > 0.00001
+                if transitioning {
+                    if startPointer == nil { startPointer = pointer }
+                    if let startPointer, let pointer,
+                       max(abs(pointer.x - startPointer.x), abs(pointer.y - startPointer.y)) > half * 0.10 {
+                        movedDuringTransition = true
+                    }
+                } else {
+                    startPointer = nil
+                    movedDuringTransition = false
+                }
+                // A stationary pointer must not steer an authored entrance or
+                // handoff. During an automatic move a traveling pointer can
+                // already be leaving the shot before the entrance is complete.
+                let followTransition = movedDuringTransition && !active.contains { $0.kind == .manual }
+                if transitioning && !followTransition {
+                    followSince = nil
+                    let release = zoom.scale < previous.scale
+                        ? (zoom.scale - 1) / (previous.scale - 1)
+                        : exp(-dt / 0.15)
+                    x.hold(at: (x.position * release).clamped(to: xBounds))
+                    y.hold(at: (y.position * release).clamped(to: yBounds))
+                } else if let pointer {
+                    if followSince == nil { followSince = time }
+                    let engage = TimelineMath.smootherStep((time - (followSince ?? time)) / 0.10)
+                    x.track((pointer.x - zoom.centerX) * travel, half: half, margin: margin, limit: limit,
+                            bounds: xBounds, time: time, dt: dt * engage, speed: followSpeed)
+                    y.track((pointer.y - zoom.centerY) * travel, half: half, margin: margin, limit: limit,
+                            bounds: yBounds, time: time, dt: dt * engage, speed: followSpeed)
+                } else {
+                    // A cropped-out pointer supplies no evidence for a pending pan.
+                    x.hold(at: x.position.clamped(to: xBounds))
+                    y.hold(at: y.position.clamped(to: yBounds))
+                    followSince = nil
+                }
+            }
+            result.append(Sample(time: time, dx: x.position, dy: y.position))
+            previous = zoom
+        }
+        return result
     }
 
     /// Linear interpolation of the precomputed offsets at `time`.

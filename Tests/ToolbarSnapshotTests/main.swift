@@ -171,7 +171,11 @@ struct ToolbarSnapshotTests {
             clickEvents: [ClickEvent(time: 1, x: 0.5, y: 0.5, button: .left)]
         )
         inspectorProject.settings.cursorAppearance = .accent
-        for (name, width, height) in [("inspector-cursor.png", 330, 720)] {
+        inspectorProject.regionEffects = [RegionEffect(clipID: inspectorProject.id,
+            sourceStart: 1, sourceEnd: 4,
+            rect: NormalizedRegionRect(x: 0.2, y: 0.2, width: 0.4, height: 0.4), preset: .tilt)]
+        for (name, width, height, tool) in [("inspector-cursor.png", 330, 720, EditorTool.cursor),
+                                          ("inspector-region.png", 292, 760, EditorTool.focus)] {
             let binding = Binding<RecordingProject>(
                 get: { inspectorProject },
                 set: { inspectorProject = $0 }
@@ -181,8 +185,10 @@ struct ToolbarSnapshotTests {
                 selectedZoomID: .constant(nil),
                 selectedChapterID: .constant(nil),
                 selectedClipID: .constant(nil),
+                selectedRegionEffectID: .constant(inspectorProject.regionEffects?.first?.id),
                 currentTime: .constant(0),
-                tool: .cursor,
+                playbackClock: EditorPlaybackClock(),
+                tool: tool,
                 isVideoEditing: false,
                 canUndoVideoEdit: false,
                 canRedoVideoEdit: false,
@@ -194,7 +200,9 @@ struct ToolbarSnapshotTests {
                 onInsertMedia: { _ in },
                 onImportSharedMedia: { _ in },
                 onSaveMediaToShared: { _ in },
-                isImportingMedia: false
+                isImportingMedia: false,
+                onSelectRegion: { _ in },
+                onPausePlayback: {}
             )
             .environmentObject(model)
             .preferredColorScheme(.dark)
@@ -214,11 +222,10 @@ struct ToolbarSnapshotTests {
             reports.append(["path": url.path, "width": image.width, "height": image.height,
                             "distinctColors": variedPixels, "bytes": size])
         }
-        // The design inspector in image-background mode, which is where the
-        // bundled background set and the macOS wallpapers are offered.
-        do {
+        // Capture each real background mode at the narrow sidebar width.
+        for style in [BackgroundStyle.none, .solid, .gradient, .image] {
             var designProject = inspectorProject
-            designProject.settings.backgroundStyle = .image
+            designProject.settings.backgroundStyle = style
             let binding = Binding<RecordingProject>(
                 get: { designProject },
                 set: { designProject = $0 }
@@ -228,7 +235,9 @@ struct ToolbarSnapshotTests {
                 selectedZoomID: .constant(nil),
                 selectedChapterID: .constant(nil),
                 selectedClipID: .constant(nil),
+                selectedRegionEffectID: .constant(inspectorProject.regionEffects?.first?.id),
                 currentTime: .constant(0),
+                playbackClock: EditorPlaybackClock(),
                 tool: .design,
                 isVideoEditing: false,
                 canUndoVideoEdit: false,
@@ -241,15 +250,17 @@ struct ToolbarSnapshotTests {
                 onInsertMedia: { _ in },
                 onImportSharedMedia: { _ in },
                 onSaveMediaToShared: { _ in },
-                isImportingMedia: false
+                isImportingMedia: false,
+                onSelectRegion: { _ in },
+                onPausePlayback: {}
             )
             .environmentObject(model)
             .preferredColorScheme(.dark)
-            .frame(width: 330, height: 900)
-            let image = try renderOffscreen(view, width: 330, height: 900)
+            .frame(width: 292, height: 900)
+            let image = try renderOffscreen(view, width: 292, height: 900)
             let variedPixels = countDistinctColors(image)
             precondition(variedPixels > 80, "The design inspector snapshot must contain rendered controls")
-            let url = output.appendingPathComponent("inspector-background.png")
+            let url = output.appendingPathComponent("inspector-background-\(style.rawValue).png")
             guard let destination = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) else {
                 throw SnapshotError.renderFailed
             }

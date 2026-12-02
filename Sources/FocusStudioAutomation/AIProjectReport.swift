@@ -30,7 +30,7 @@ public enum AIProjectReport {
 
     /// The project block of the assistant's prompt, in English (it is read by
     /// the model). Nil explains how to get a project open.
-    static func summary(of project: RecordingProject?, assetsDirectory: URL) -> String {
+    static func summary(of project: RecordingProject?, assetsDirectory: URL, includeZoomDetails: Bool = true) -> String {
         guard let project else { return "No recording is open. Use list_projects and open_project, or record a new demo." }
         let settings = project.settings
         var lines: [String] = []
@@ -38,18 +38,22 @@ public enum AIProjectReport {
         lines.append("Title: \(title.isEmpty ? "Untitled" : title) | Duration: \(seconds(project.duration)) s | Source: \(project.sourceWidth)×\(project.sourceHeight) | Clicks: \(project.clickEvents.count) | Zooms: \(project.zoomSegments.filter(\.isEnabled).count) | Chapters: \(project.chapters?.count ?? 0)")
         let interactions = project.resolvedInteractions
         lines.append("Interaction trace: source \(project.interactionTrace?.source.rawValue ?? "system") | cursor display \(project.interactionTrace?.cursorDisplayMode.rawValue ?? "overlay") | cursor samples \(interactions.cursorSamples.count) | events \(project.interactionTrace?.events.count ?? 0) | typing events \(project.resolvedTypingActivity.count) | rejected events \(interactions.rejectedEventCount)")
-        lines.append("Look: background \(backgroundDescription(settings)) | aspect \(settings.aspectRatio.title) | padding \(Int(settings.padding)) px | corner radius \(Int(settings.cornerRadius)) px | shadow \(seconds(settings.shadow)) | screen animation \(settings.screenAnimation.rawValue) | zoom scale \(seconds(settings.zoomScale))× | cursor follow \(seconds(settings.resolvedZoomFollowsCursor)) (0 = fixed target) | caption \(settings.resolvedCaptionStyle.position.rawValue)")
+        lines.append("Look: background \(backgroundDescription(settings)) | aspect \(settings.resolvedCanvasAspectRatio.title) | padding \(Int(settings.resolvedFramePadding)) px | corner radius \(Int(settings.resolvedFrameCornerRadius)) px | shadow \(seconds(settings.resolvedFrameShadow)) | screen animation \(settings.screenAnimation.rawValue) | zoom scale \(seconds(settings.zoomScale))× | cursor follow \(seconds(settings.resolvedZoomFollowsCursor)) (0 = fixed target) | follow speed \(seconds(settings.resolvedZoomFollowSpeed))×")
         if let description = settings.productDescription?.trimmingCharacters(in: .whitespacesAndNewlines), !description.isEmpty {
             lines.append("Product: \(String(description.prefix(400)))")
         }
         let audio = settings.resolvedProductDemoAudio
         let music = audio.backgroundMusicPath.map { URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent } ?? "none"
         lines.append("Zoom style: automatic zooms \(settings.autoZoomEnabled ? "on" : "off") | hold \(seconds(settings.zoomHold)) s | ease in \(seconds(settings.zoomEaseIn)) s | ease out \(seconds(settings.zoomEaseOut)) s | chain gap \(seconds(settings.resolvedZoomChainGap)) s")
-        lines.append("Zoom motion presets (per segment): classic = direct zoom; tiltReveal = diagonal tilt in and restore; slideFocus = sideward reveal; softDrift = subtle floating move. Set motion_preset in add_zoom or update_zoom.")
+        if includeZoomDetails {
+            lines.append("Zoom motion presets (per segment): classic = direct zoom; tiltReveal = diagonal tilt in and restore; slideFocus = sideward reveal; softDrift = subtle floating move. Set motion_preset in add_zoom or update_zoom.")
+        }
+        lines.append("Local highlights: \(project.regionEffects?.count ?? 0). Use capture_frame source_frame=true to inspect the uncropped source, then add_region_effect with clip_id and output start/end. Presets spotlight/lift/tilt; fixed rectangle, no object tracking. get_project lists stable effect IDs, including trimmed-away effects.")
         if settings.autoZoomEnabled, project.zoomSegments.isEmpty, !TimelineMath.hasAutomaticZoomInput(in: project) {
             lines.append("No eligible clicks or typing were captured inside the visible crop. Browser/AX automation may not emit system input events. Use add_zoom at your observed interaction times; enabling automatic zooms cannot recover missing events.")
         }
         lines.append("Audio: music \(music) (volume \(seconds(audio.backgroundMusicVolume))) | click sound \(audio.clickSoundEnabled ? "on" : "off") | zoom whoosh \(audio.zoomTransitionSoundEnabled ? "on" : "off")")
+        lines.append("Voiceover: \(audio.voiceovers?.count ?? 0) clip(s). edit_voiceover adds a local audio file, edits source_in/source_out/timeline_start/volume/fades or removes a clip; get_project exposes stable IDs. set_audio_mix controls recorded audio and music ducking. Video ripple edits also remap speech, so finish picture editing first when possible.")
         lines.append("Export: \(settings.exportWidth) px wide | \(settings.frameRate) fps")
         if let timeline = try? DemoVideoTimeline(project: project) {
             lines.append("Video track: \(timeline.clips.count) clip(s) | \(timeline.transitions.filter { $0.preset != .cut }.count) visual transition(s). Use get_timeline for stable clip IDs and in/out points.")
@@ -59,7 +63,7 @@ public enum AIProjectReport {
             lines.append("Editor media library: \(media.count) asset(s). \(listed.joined(separator: ", ")). Use list_media_assets for all IDs and insert_media_asset to place one on the track.")
         }
         let zooms = AIToolSupport.orderedZooms(project)
-        if !zooms.isEmpty {
+        if includeZoomDetails, !zooms.isEmpty {
             let listed = zooms.prefix(maximumListedZooms).map { "#\($0.index) \(AIToolSupport.zoomLine($0.segment))" }
             var text = "Zooms (time order): " + listed.joined(separator: "; ")
             if zooms.count > maximumListedZooms { text += "; and \(zooms.count - maximumListedZooms) more" }
@@ -67,7 +71,7 @@ public enum AIProjectReport {
         }
         if let chapters = project.chapters, !chapters.isEmpty {
             let listed = chapters.sorted(by: ChapterMath.precedes).prefix(maximumListedChapters).enumerated().map { index, chapter in
-                "\(index + 1). \(seconds(chapter.start))–\(seconds(chapter.end)) s \(clipped(chapter.title, to: maximumListedCaption))\(chapter.caption.isEmpty ? "" : " — \(clipped(chapter.caption, to: maximumListedCaption))")"
+                "\(index + 1). \(seconds(chapter.start))–\(seconds(chapter.end)) s \(clipped(chapter.title, to: maximumListedCaption))"
             }
             var text = "Chapters: " + listed.joined(separator: "; ")
             if chapters.count > maximumListedChapters { text += "; and \(chapters.count - maximumListedChapters) more" }
@@ -89,12 +93,15 @@ public enum AIProjectReport {
         of project: RecordingProject,
         isOpen: Bool,
         assetsDirectory: URL?,
-        musicTracks: [AIMusicTrack] = []
+        musicTracks: [AIMusicTrack] = [],
+        selectedZoomID: UUID? = nil
     ) -> AIJSONValue {
         let settings = project.settings
         let zooms = AIToolSupport.orderedZooms(project)
+        let selected = isOpen ? selectedZoomID.flatMap { id in zooms.first { $0.segment.id == id } } : nil
         let chapters = (project.chapters ?? []).sorted(by: ChapterMath.precedes)
         let typing = project.resolvedTypingActivity
+        let regionPlacements = (try? RegionEffectTimeline(project: project).placements) ?? []
         let clickItems = sampled(project.clickEvents.sorted { $0.time < $1.time }, limit: maximumDataClicks)
             .map { click -> AIJSONValue in [.rounded(click.time), .rounded(click.x), .rounded(click.y)] }
         let typingItems = sampled(typing.sorted { $0.time < $1.time }, limit: maximumDataTyping)
@@ -113,8 +120,16 @@ public enum AIProjectReport {
             "export_width": AIJSONValue(settings.exportWidth),
             "frame_rate": AIJSONValue(settings.frameRate),
             "zoom_count": AIJSONValue(zooms.count),
+            "selected_zoom_id": selected.map { AIJSONValue($0.segment.id.uuidString) } ?? .null,
+            "selected_zoom": selected.map { zoomData(index: $0.index, segment: $0.segment, settings: settings) } ?? .null,
             "zoom_motion_presets": .array(ZoomMotionPreset.allCases.map { AIJSONValue($0.rawValue) }),
-            "zooms": .array(zooms.prefix(maximumDataZooms).map { zoomData(index: $0.index, segment: $0.segment) }),
+            "zooms": .array(zooms.prefix(maximumDataZooms).map { zoomData(index: $0.index, segment: $0.segment, settings: settings) }),
+            "region_effect_count": AIJSONValue(project.regionEffects?.count ?? 0),
+            "region_effect_presets": .array(RegionEffectPreset.allCases.map { AIJSONValue($0.rawValue) }),
+            "region_effect_backgrounds": .array(RegionEffectBackground.allCases.map { AIJSONValue($0.rawValue) }),
+            "region_effects": .array((project.regionEffects ?? []).prefix(128).map { effect in
+                RegionEffectToolSupport.data(effect, placement: regionPlacements.first { $0.effect.id == effect.id })
+            }),
             "chapter_count": AIJSONValue(chapters.count),
             "chapters": .array(chapters.prefix(maximumDataChapters).enumerated().map { chapterData(index: $0.offset + 1, chapter: $0.element) }),
             "clicks": [
@@ -137,9 +152,9 @@ public enum AIProjectReport {
         ]
     }
 
-    /// The look under update_settings' argument names.
+    /// Stored look under update_settings' argument names. Effective frame
+    /// geometry is separate so an assistant can restore retained decoration.
     static func lookData(_ settings: ProjectSettings) -> AIJSONValue {
-        let caption = settings.resolvedCaptionStyle
         let preset = BackgroundPreset.allCases.first { $0.matches(primary: settings.backgroundColor, secondary: settings.secondaryBackgroundColor) }
         let description = settings.productDescription?.trimmingCharacters(in: .whitespacesAndNewlines)
         return [
@@ -156,11 +171,16 @@ public enum AIProjectReport {
             "screenAnimation": AIJSONValue(settings.screenAnimation.rawValue),
             "zoomScale": .rounded(settings.zoomScale),
             "zoomFollowsCursor": .rounded(settings.resolvedZoomFollowsCursor),
+            "zoomFollowSpeed": .rounded(settings.resolvedZoomFollowSpeed),
+            "cursorScale": .rounded(settings.resolvedCursorScale),
             "aspectRatio": AIJSONValue(settings.aspectRatio.rawValue),
+            "effectiveFrame": [
+                "aspectRatio": AIJSONValue(settings.resolvedCanvasAspectRatio.rawValue),
+                "padding": .rounded(settings.resolvedFramePadding),
+                "cornerRadius": .rounded(settings.resolvedFrameCornerRadius),
+                "shadow": .rounded(settings.resolvedFrameShadow),
+            ],
             "motionBlur": .rounded(settings.motionBlur),
-            "captionPosition": AIJSONValue(caption.position.rawValue),
-            "captionScale": .rounded(caption.scale),
-            "showsChapterNumber": AIJSONValue(caption.showsChapterNumber),
             "productDescription": (description?.isEmpty ?? true) ? .null : AIJSONValue(clipped(description!)),
         ]
     }
@@ -188,9 +208,15 @@ public enum AIProjectReport {
                 "title": AIJSONValue(track?.title ?? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent),
                 "track_id": track.map { .string($0.id) } ?? .null,
                 "volume": .rounded(audio.backgroundMusicVolume),
+                "fade_in": .rounded(audio.backgroundMusicFadeIn),
+                "fade_out": .rounded(audio.backgroundMusicFadeOut),
             ]
         }
         return [
+            "source_volume": .rounded(audio.sourceAudioVolume),
+            "voiceovers": .array((audio.voiceovers ?? []).map(VoiceoverToolSupport.data)),
+            "duck_music": AIJSONValue(audio.voiceoverDuckingLevel != nil),
+            "duck_level": audio.voiceoverDuckingLevel.map { .rounded($0) } ?? .null,
             "background_music": music,
             "click": AIJSONValue(audio.clickSoundEnabled),
             "click_volume": .rounded(audio.clickSoundVolume),
@@ -200,7 +226,7 @@ public enum AIProjectReport {
     }
 
     /// One zoom with its 1-based time-order number and its stable id.
-    static func zoomData(index: Int, segment: ZoomSegment) -> AIJSONValue {
+    static func zoomData(index: Int, segment: ZoomSegment, settings: ProjectSettings) -> AIJSONValue {
         [
             "index": AIJSONValue(index),
             "id": AIJSONValue(segment.id.uuidString),
@@ -210,6 +236,8 @@ public enum AIProjectReport {
             "y": .rounded(segment.targetY),
             "scale": .rounded(segment.scale),
             "motion_preset": AIJSONValue(segment.motionPreset.rawValue),
+            "follow_speed": .rounded(segment.resolvedZoomFollowSpeed(settings: settings)),
+            "inherits_follow_speed": AIJSONValue(segment.zoomFollowSpeed == nil),
             // Null means the project's zoomEaseIn/zoomEaseOut is inherited.
             "ease_in": segment.zoomEaseIn.map { .rounded($0) } ?? .null,
             "ease_out": segment.zoomEaseOut.map { .rounded($0) } ?? .null,
@@ -224,7 +252,6 @@ public enum AIProjectReport {
             "start": .rounded(chapter.start),
             "end": .rounded(chapter.end),
             "title": AIJSONValue(clipped(chapter.title, to: maximumDataChapterText)),
-            "caption": AIJSONValue(clipped(chapter.caption, to: maximumDataChapterText)),
         ]
     }
 
@@ -269,6 +296,8 @@ public enum AIProjectReport {
 
     static func backgroundDescription(_ settings: ProjectSettings) -> String {
         switch settings.backgroundStyle {
+        case .none:
+            return "none (cropped source; retained frame settings are inactive)"
         case .image:
             let name = settings.backgroundImagePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "?"
             return "image (\(name))"

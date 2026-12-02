@@ -23,17 +23,22 @@ public struct CursorSample: Codable, Hashable, Sendable {
     public var x: Double
     public var y: Double
     public var cursorKind: CursorKind
+    /// Whether a button was held at capture time. Nil means an older recording
+    /// did not observe button state; never infer that such motion is safe to straighten.
+    public var isDragging: Bool?
 
     public init(
         time: Double,
         x: Double,
         y: Double,
-        cursorKind: CursorKind = .arrow
+        cursorKind: CursorKind = .arrow,
+        isDragging: Bool? = nil
     ) {
         self.time = time
         self.x = x
         self.y = y
         self.cursorKind = cursorKind
+        self.isDragging = isDragging
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -41,6 +46,7 @@ public struct CursorSample: Codable, Hashable, Sendable {
         case x
         case y
         case cursorKind
+        case isDragging
     }
 
     public init(from decoder: Decoder) throws {
@@ -49,6 +55,7 @@ public struct CursorSample: Codable, Hashable, Sendable {
         x = try container.decode(Double.self, forKey: .x)
         y = try container.decode(Double.self, forKey: .y)
         cursorKind = try container.decodeIfPresent(CursorKind.self, forKey: .cursorKind) ?? .arrow
+        isDragging = try container.decodeIfPresent(Bool.self, forKey: .isDragging)
     }
 }
 
@@ -215,6 +222,8 @@ public struct ZoomSegment: Codable, Hashable, Sendable, Identifiable {
     /// Nil inherits the project transition duration. Optional for old projects.
     public var zoomEaseIn: Double?
     public var zoomEaseOut: Double?
+    /// Optional camera response override for this cue; nil inherits the project's speed.
+    public var zoomFollowSpeed: Double?
     public var motionPreset: ZoomMotionPreset
     public var automaticSource: ZoomAutomaticSource?
 
@@ -230,6 +239,7 @@ public struct ZoomSegment: Codable, Hashable, Sendable, Identifiable {
         isInstant: Bool = false,
         zoomEaseIn: Double? = nil,
         zoomEaseOut: Double? = nil,
+        zoomFollowSpeed: Double? = nil,
         motionPreset: ZoomMotionPreset = .classic,
         automaticSource: ZoomAutomaticSource? = nil
     ) {
@@ -244,13 +254,14 @@ public struct ZoomSegment: Codable, Hashable, Sendable, Identifiable {
         self.isInstant = isInstant
         self.zoomEaseIn = zoomEaseIn
         self.zoomEaseOut = zoomEaseOut
+        self.zoomFollowSpeed = zoomFollowSpeed
         self.motionPreset = motionPreset
         self.automaticSource = automaticSource
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, start, end, targetX, targetY, scale, kind, isEnabled, isInstant
-        case zoomEaseIn, zoomEaseOut, motionPreset, automaticSource
+        case zoomEaseIn, zoomEaseOut, zoomFollowSpeed, motionPreset, automaticSource
     }
 
     public init(from decoder: Decoder) throws {
@@ -266,6 +277,7 @@ public struct ZoomSegment: Codable, Hashable, Sendable, Identifiable {
         isInstant = try values.decode(Bool.self, forKey: .isInstant)
         zoomEaseIn = try values.decodeIfPresent(Double.self, forKey: .zoomEaseIn)
         zoomEaseOut = try values.decodeIfPresent(Double.self, forKey: .zoomEaseOut)
+        zoomFollowSpeed = try values.decodeIfPresent(Double.self, forKey: .zoomFollowSpeed)
         // Missing or newer unknown presets preserve old recordings' appearance.
         motionPreset = (try? values.decode(ZoomMotionPreset.self, forKey: .motionPreset)) ?? .classic
         automaticSource = try values.decodeIfPresent(ZoomAutomaticSource.self, forKey: .automaticSource)
@@ -284,8 +296,14 @@ public struct ZoomSegment: Codable, Hashable, Sendable, Identifiable {
         try values.encode(isInstant, forKey: .isInstant)
         try values.encodeIfPresent(zoomEaseIn, forKey: .zoomEaseIn)
         try values.encodeIfPresent(zoomEaseOut, forKey: .zoomEaseOut)
+        try values.encodeIfPresent(zoomFollowSpeed, forKey: .zoomFollowSpeed)
         try values.encode(motionPreset, forKey: .motionPreset)
         try values.encodeIfPresent(automaticSource, forKey: .automaticSource)
+    }
+
+    public func resolvedZoomFollowSpeed(settings: ProjectSettings) -> Double {
+        guard let zoomFollowSpeed, zoomFollowSpeed.isFinite else { return settings.resolvedZoomFollowSpeed }
+        return zoomFollowSpeed.clamped(to: ProjectSettings.zoomFollowSpeedRange)
     }
 }
 
@@ -321,6 +339,8 @@ public enum CanvasAspectRatio: String, Codable, Sendable, CaseIterable {
 }
 
 public enum BackgroundStyle: String, Codable, Sendable, CaseIterable {
+    /// Show the recording at its own cropped aspect ratio without a frame.
+    case none
     case solid
     case gradient
     case image
@@ -566,6 +586,10 @@ public struct ProductDemoAudioSettings: Codable, Hashable, Sendable {
     public var backgroundMusicVolume: Double
     public var backgroundMusicFadeIn: Double
     public var backgroundMusicFadeOut: Double
+    /// Optional for older project compatibility. Speech is never looped.
+    public var voiceovers: [VoiceoverClip]?
+    /// Music gain multiplier during speech; nil disables automatic ducking.
+    public var voiceoverDuckingLevel: Double?
 
     public var clickSoundEnabled: Bool
     public var clickSoundVolume: Double
@@ -588,8 +612,12 @@ public struct ProductDemoAudioSettings: Codable, Hashable, Sendable {
         clickSoundPath: String? = nil,
         zoomTransitionSoundEnabled: Bool = false,
         zoomTransitionSoundVolume: Double = 0.28,
-        zoomTransitionSoundPath: String? = nil
+        zoomTransitionSoundPath: String? = nil,
+        voiceovers: [VoiceoverClip]? = nil,
+        voiceoverDuckingLevel: Double? = nil
     ) {
+        self.voiceovers = voiceovers
+        self.voiceoverDuckingLevel = voiceoverDuckingLevel
         self.sourceAudioVolume = sourceAudioVolume
         self.backgroundMusicPath = backgroundMusicPath
         self.backgroundMusicVolume = backgroundMusicVolume
@@ -723,19 +751,25 @@ public struct CaptionStyle: Codable, Hashable, Sendable {
 }
 
 public struct ProjectSettings: Codable, Hashable, Sendable {
+    public static let defaultZoomEaseIn = 0.7
+    public static let defaultZoomHold = 1.4
+    public static let defaultZoomEaseOut = 0.8
     public var autoZoomEnabled = true
     public var zoomScale = 1.75
     public var zoomLeadIn = 0.10
-    public var zoomEaseIn = 0.42
-    public var zoomHold = 0.90
-    public var zoomEaseOut = 0.52
+    public var zoomEaseIn = Self.defaultZoomEaseIn
+    /// Readable time at full magnification, after the incoming transition.
+    public var zoomHold = Self.defaultZoomHold
+    public var zoomEaseOut = Self.defaultZoomEaseOut
     /// Missing in older projects; only newly captured typing metadata uses it.
     public var typingZoom: TypingZoomSettings?
-    public var cursorScale = 1.35
+    public static let cursorScaleRange = 0.5...8.0
+    public static let defaultCursorScale = 1.35
+    public var cursorScale = Self.defaultCursorScale
     public var cursorAnimation: CursorAnimationStyle = .smooth
-    /// Optional so projects saved before cursor themes were introduced decode
-    /// with the native system cursor instead of failing migration.
-    public var cursorAppearance: CursorAppearance?
+    /// New projects use our crisp outlined arrow. Optional so projects saved
+    /// before cursor themes decode with the native system cursor unchanged.
+    public var cursorAppearance: CursorAppearance? = .elevated
     /// Non-destructive pointer visibility. Missing in older recordings means
     /// visible; click feedback, cursor metadata and automatic zoom are separate.
     public var showCursor: Bool?
@@ -747,6 +781,11 @@ public struct ProjectSettings: Codable, Hashable, Sendable {
     /// How strongly the camera drifts after the pointer while zoomed in (0 off,
     /// 1 full). Optional so earlier projects decode unchanged.
     public var zoomFollowsCursor: Double?
+    /// Camera response relative to the original follow algorithm. Older
+    /// projects decode a missing value as nil and retain their original timing.
+    public static let zoomFollowSpeedRange = 0.25...2.0
+    public static let defaultZoomFollowSpeed = 0.75
+    public var zoomFollowSpeed: Double? = Self.defaultZoomFollowSpeed
     public var hideIdleCursor = true
     public var showClickRing = true
     /// Optional to keep recordings saved before editable click feedback readable.
@@ -780,6 +819,18 @@ public struct ProjectSettings: Codable, Hashable, Sendable {
 
     public init() {}
 
+    /// Decoration settings remain stored while the original-frame mode is on,
+    /// so switching backgrounds never destroys the previous composition.
+    public var hasDecorativeBackground: Bool { backgroundStyle != .none }
+
+    public var resolvedCanvasAspectRatio: CanvasAspectRatio {
+        hasDecorativeBackground ? aspectRatio : .automatic
+    }
+
+    public var resolvedFramePadding: Double { hasDecorativeBackground ? padding : 0 }
+    public var resolvedFrameCornerRadius: Double { hasDecorativeBackground ? cornerRadius : 0 }
+    public var resolvedFrameShadow: Double { hasDecorativeBackground ? shadow : 0 }
+
     public var resolvedCaptionStyle: CaptionStyle {
         (captionStyle ?? CaptionStyle()).sanitized
     }
@@ -791,6 +842,10 @@ public struct ProjectSettings: Codable, Hashable, Sendable {
 
     public var resolvedCursorAppearance: CursorAppearance {
         cursorAppearance ?? .system
+    }
+
+    public var resolvedCursorScale: Double {
+        cursorScale.isFinite ? cursorScale.clamped(to: Self.cursorScaleRange) : Self.defaultCursorScale
     }
 
     public var resolvedShowCursor: Bool {
@@ -813,6 +868,11 @@ public struct ProjectSettings: Codable, Hashable, Sendable {
     public var resolvedZoomFollowsCursor: Double {
         guard let zoomFollowsCursor, zoomFollowsCursor.isFinite else { return Self.defaultZoomFollowsCursor }
         return zoomFollowsCursor.clamped(to: 0...1)
+    }
+
+    public var resolvedZoomFollowSpeed: Double {
+        guard let zoomFollowSpeed, zoomFollowSpeed.isFinite else { return 1 }
+        return zoomFollowSpeed.clamped(to: Self.zoomFollowSpeedRange)
     }
 
     public var resolvedZoomChainGap: Double {
@@ -857,6 +917,8 @@ public struct RecordingProject: Codable, Hashable, Sendable, Identifiable {
     /// Optional so existing projects remain readable without migration.
     public var typingActivity: [TypingActivity]?
     public var zoomSegments: [ZoomSegment]
+    /// Source-bound local highlights. Absent on projects saved before build 58.
+    public var regionEffects: [RegionEffect]?
     /// Narrated chapters with on-video captions. Optional so projects written
     /// by earlier builds decode unchanged; nil and empty are equivalent.
     public var chapters: [DemoChapter]?
@@ -880,6 +942,7 @@ public struct RecordingProject: Codable, Hashable, Sendable, Identifiable {
         videoSourceDuration: Double? = nil,
         typingActivity: [TypingActivity]? = nil,
         zoomSegments: [ZoomSegment] = [],
+        regionEffects: [RegionEffect]? = nil,
         chapters: [DemoChapter]? = nil,
         settings: ProjectSettings = .init()
     ) {
@@ -900,6 +963,7 @@ public struct RecordingProject: Codable, Hashable, Sendable, Identifiable {
         self.videoSourceDuration = videoSourceDuration
         self.typingActivity = typingActivity
         self.zoomSegments = zoomSegments
+        self.regionEffects = regionEffects
         self.chapters = chapters
         self.settings = settings
     }

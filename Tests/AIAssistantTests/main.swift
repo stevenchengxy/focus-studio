@@ -19,6 +19,12 @@ struct AIAssistantTests {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
+        if ProcessInfo.processInfo.environment["FOCUS_STUDIO_TEST_FILTER"] == "zoom-timing" {
+            try await demoEditingMinimumZoomDuration(root: root)
+            print("AIAssistantTests: PASS (zoom timing boundary, enable/disable, add/update parity and atomic invalid edits)")
+            return
+        }
+
         step("protocol parsing"); protocolParsing()
         step("video timeline rendering"); try await videoTimelineRendering(root: root)
         step("media library assistant tools"); try await mediaLibraryTools(root: root)
@@ -33,6 +39,7 @@ struct AIAssistantTests {
         step("recording text arguments"); try await recordingTextArguments(root: root)
         step("visible demo page preparation"); try await demoPageArguments(root: root)
         step("update_settings"); try await updateSettingsValidation(root: root)
+        step("background visibility settings"); try await backgroundVisibilitySettings(root: root)
         step("set_chapters"); try await setChaptersSanitization(root: root)
         step("dropped writes"); try await droppedWrites(root: root)
         step("interleaved edits"); try await interleavedEdits(root: root)
@@ -40,9 +47,13 @@ struct AIAssistantTests {
         step("app control: permission, main display, joined stops"); try await recordingEdgeCases(root: root)
         step("app control: library"); try await libraryControl(root: root)
         step("zoom tools"); try await zoomTools(root: root)
+        step("region effect tools"); try await regionEffectTools(root: root)
+        step("voiceover tools"); try await voiceoverTools(root: root)
+        step("speech tools"); try await speechTools(root: root)
         step("non-destructive demo editing"); try await demoEditing(root: root)
         step("video track editing tools"); try await timelineEditingTools(root: root)
         step("audio tools"); try await audioTools(root: root)
+        step("export entitlements"); try await exportEntitlements(root: root)
         step("export paths"); try exportPaths(root: root)
         step("export guard"); try await exportGuard(root: root)
         step("assemble_video"); try await assembleVideo(root: root)
@@ -593,44 +604,99 @@ struct AIAssistantTests {
     // MARK: - Tool validation
 
     @MainActor
+    static func backgroundVisibilitySettings(root: URL) async throws {
+        let image = root.appendingPathComponent("retained-background.jpg")
+        try Pixels.writeJPEG(width: 64, height: 36, color: (0.2, 0.3, 0.6), to: image)
+        let box = ProjectBox(makeProject(sourceVideoPath: "/nonexistent.mp4", duration: 12))
+        let context = makeContext(root: root, box: box)
+        let tool = UpdateSettingsTool()
+        _ = try await tool.run(arguments: ["backgroundImagePath": image.path, "padding": 48,
+            "cornerRadius": 24, "shadow": 0.4, "aspectRatio": "vertical", "backgroundBlur": 12,
+            "backgroundBrightness": 0.2], context: context, progress: { _ in })
+        let decorated = box.project!.settings
+        let hidden = try await tool.run(arguments: ["backgroundStyle": "none"], context: context, progress: { _ in })
+        var expected = decorated
+        expected.backgroundStyle = .none
+        check(box.project!.settings == expected, "hiding the background changes only its style, preserving the image, colours and framing")
+        check(hidden.data?["look"]?["padding"] == 48 && hidden.data?["look"]?["aspectRatio"] == "vertical"
+              && hidden.data?["look"]?["effectiveFrame"]?["padding"] == 0
+              && hidden.data?["look"]?["effectiveFrame"]?["cornerRadius"] == 0
+              && hidden.data?["look"]?["effectiveFrame"]?["shadow"] == 0
+              && hidden.data?["look"]?["effectiveFrame"]?["aspectRatio"] == "automatic",
+              "automation distinguishes retained settings from effective source-only framing")
+        let summary = AIProjectReport.summary(of: box.project, assetsDirectory: root)
+        check(summary.contains("background none (cropped source") && summary.contains("padding 0 px | corner radius 0 px | shadow 0"),
+              "the assistant reads the actual undecorated frame")
+        _ = try await tool.run(arguments: ["backgroundStyle": "none"], context: context, progress: { _ in })
+        check(box.project!.settings == expected, "repeating source-only mode is idempotent")
+        let restored = try JSONDecoder().decode(RecordingProject.self, from: JSONEncoder().encode(box.project!))
+        check(restored.settings == expected, "source-only mode and retained decoration survive save and reopen")
+        _ = try await tool.run(arguments: ["backgroundStyle": "image"], context: context, progress: { _ in })
+        check(box.project!.settings == decorated, "restoring the background needs no path re-import and restores all former framing")
+        let properties = tool.parametersSchema["properties"] as? [String: Any]
+        let style = properties?["backgroundStyle"] as? [String: Any]
+        check((style?["enum"] as? [String])?.contains("none") == true,
+              "the in-app assistant can request source-only mode")
+    }
+
+    @MainActor
     static func updateSettingsValidation(root: URL) async throws {
         let box = ProjectBox(makeProject(sourceVideoPath: "/nonexistent.mp4", duration: 12))
         let context = makeContext(root: root, box: box)
         let tool = UpdateSettingsTool()
         let result = try await tool.run(
-            arguments: ["backgroundPreset": "ocean", "padding": 10_000, "aspectRatio": "9:16", "zoomScale": "2.2", "screenAnimation": "Snappy", "captionPosition": "top", "showsChapterNumber": false],
+            arguments: ["backgroundPreset": "ocean", "padding": 10_000, "aspectRatio": "9:16", "zoomScale": "2.2", "screenAnimation": "Snappy"],
             context: context, progress: { _ in }
         )
         let settings = box.project!.settings
         check(settings.backgroundStyle == .gradient && settings.backgroundColor == "#0866C6" && settings.secondaryBackgroundColor == "#21D4B4", "preset sets both colours and the gradient style")
         check(settings.padding == 160, "padding is clamped to the inspector range: \(settings.padding)")
         check(settings.aspectRatio == .vertical && settings.zoomScale == 2.2 && settings.screenAnimation == .snappy, "ratios, numeric strings and case-insensitive enums are accepted")
-        check(settings.resolvedCaptionStyle.position == .top && settings.resolvedCaptionStyle.showsChapterNumber == false, "caption style keys apply")
         check(result.text.contains("padding") && result.text.contains("clamped"), "clamping is reported: \(result.text)")
         check(settings.zoomFollowsCursor == nil && settings.resolvedZoomFollowsCursor == ProjectSettings.defaultZoomFollowsCursor,
               "Unrelated edits preserve the existing cursor-follow default")
         let originalZooms = box.project!.zoomSegments
+        check(settings.resolvedCursorScale == 1.35, "Existing projects keep their original cursor size")
+        let largeCursor = try await tool.run(arguments: ["cursorScale": 6.5], context: context, progress: { _ in })
+        check(largeCursor.data?["look"]?["cursorScale"] == 6.5 && box.project!.settings.resolvedCursorScale == 6.5,
+              "A scale beyond the old slider limit is persisted and reported")
+        let cappedCursor = try await tool.run(arguments: ["cursorScale": 20], context: context, progress: { _ in })
+        check(cappedCursor.data?["look"]?["cursorScale"] == 8 && cappedCursor.text.contains("clamped") && box.project!.zoomSegments == originalZooms,
+              "MCP shares the editor's cursor limit without rewriting camera edits")
         let lockedCamera = try await tool.run(arguments: ["zoomFollowsCursor": 0], context: context, progress: { _ in })
         check(box.project!.settings.zoomFollowsCursor == 0 && lockedCamera.data?["look"]?["zoomFollowsCursor"] == 0,
               "A camera lock is stored and reported without changing zoom targets")
+        var expectedSlow = box.project!.settings
+        expectedSlow.zoomFollowSpeed = 0.55
+        let slowCamera = try await tool.run(arguments: ["zoomFollowSpeed": 0.55], context: context, progress: { _ in })
+        check(box.project!.settings == expectedSlow && slowCamera.data?["look"]?["zoomFollowSpeed"] == 0.55,
+              "Changing speed while locked preserves framing, zoom timing and cursor size")
         check(AIProjectReport.summary(of: box.project, assetsDirectory: root).contains("cursor follow 0"),
               "The assistant's project summary exposes a fixed camera for diagnosing result framing")
         let restored = try JSONDecoder().decode(RecordingProject.self, from: JSONEncoder().encode(box.project!))
-        check(restored.settings.zoomFollowsCursor == 0 && restored.zoomSegments == originalZooms,
-              "A saved project retains the explicit zero follow setting and all authored zooms")
+        check(restored.settings.zoomFollowsCursor == 0 && restored.settings.zoomFollowSpeed == 0.55 && restored.zoomSegments == originalZooms,
+              "A saved project retains the explicit lock, follow speed and authored zooms")
         let lowFollow = try await tool.run(arguments: ["zoomFollowsCursor": -2], context: context, progress: { _ in })
         check(box.project!.settings.zoomFollowsCursor == 0 && lowFollow.text.contains("clamped"), "Negative cursor follow clamps to zero")
         let highFollow = try await tool.run(arguments: ["zoomFollowsCursor": 3], context: context, progress: { _ in })
         check(box.project!.settings.zoomFollowsCursor == 1 && highFollow.text.contains("clamped"), "Cursor follow above one clamps to one")
         _ = try await tool.run(arguments: ["zoomFollowsCursor": 0.37], context: context, progress: { _ in })
         _ = try await tool.run(arguments: ["padding": 160], context: context, progress: { _ in })
-        check(box.project!.settings.zoomFollowsCursor == 0.37 && box.project!.zoomSegments == originalZooms,
-              "Later unrelated edits preserve the selected follow strength and existing zoom IDs")
+        check(box.project!.settings.zoomFollowsCursor == 0.37 && box.project!.settings.zoomFollowSpeed == 0.55 && box.project!.zoomSegments == originalZooms,
+              "Re-enabling follow and editing the frame preserve the selected speed and existing zoom IDs")
+        for (requestedSpeed, expectedSpeed) in [(0.0, 0.25), (10.0, 2.0)] {
+            let bounded = try await tool.run(arguments: ["zoomFollowSpeed": requestedSpeed], context: context, progress: { _ in })
+            check(bounded.data?["look"]?["zoomFollowSpeed"]?.doubleValue == expectedSpeed && bounded.text.contains("clamped"),
+                  "Out-of-range follow speed is reported and limited to the inspector range")
+        }
 
         let before = box.project!.settings
         for invalid in ["cursor" as Any, Double.nan, Double.infinity] {
             await expectThrows("invalid cursor follow") {
                 _ = try await tool.run(arguments: ["zoomFollowsCursor": invalid, "padding": 20], context: context, progress: { _ in })
+            }
+            await expectThrows("invalid camera follow speed") {
+                _ = try await tool.run(arguments: ["zoomFollowSpeed": invalid, "padding": 20], context: context, progress: { _ in })
             }
         }
         await expectThrows("unknown key") { _ = try await tool.run(arguments: ["bogus": 1], context: context, progress: { _ in }) }
@@ -647,6 +713,8 @@ struct AIAssistantTests {
 
         // Export width and frame rate take exactly the editor's choices.
         let properties = tool.parametersSchema["properties"] as? [String: Any]
+        let sizeProperty = properties?["cursorScale"] as? [String: Any]
+        check(sizeProperty?["minimum"] as? Double == 0.5 && sizeProperty?["maximum"] as? Double == 8, "Cursor size is discoverable in the tool schema")
         let followProperty = properties?["zoomFollowsCursor"] as? [String: Any]
         check(followProperty?["type"] as? String == "number" && followProperty?["minimum"] as? Int == 0 && followProperty?["maximum"] as? Int == 1,
               "Cursor follow uses the existing editor's zero-to-one range")
@@ -698,8 +766,8 @@ struct AIAssistantTests {
         ]], context: context, progress: { _ in })
         let chapters = box.project!.chapters ?? []
         check(chapters.map(\.title) == ["First", "Second"], "invalid chapters are dropped and the rest sorted: \(chapters.map(\.title))")
-        check(chapters[0].caption == "Cap" && chapters[0].end == 4.5, "captions are trimmed and numeric strings accepted")
-        check(result.text.contains("2") && result.text.contains("First — Cap"), "result lists the chapters: \(result.text)")
+        check(chapters[0].caption.isEmpty && chapters[0].end == 4.5, "legacy caption arguments do not create subtitles; numeric strings accepted")
+        check(result.text.contains("2") && result.text.contains("First") && !result.text.contains("Cap"), "result lists the chapters: \(result.text)")
 
         _ = try await tool.run(arguments: ["chapters": [["start": 9.5, "end": 12, "title": "Third"]], "append": true], context: context, progress: { _ in })
         check(box.project!.chapters?.map(\.title) == ["First", "Second", "Third"], "append keeps existing chapters")
@@ -782,8 +850,8 @@ struct AIAssistantTests {
         // update_settings(padding) while another edit sets zoomHold.
         box.writeCount = 0
         box.afterNextRead = { box.project!.settings.zoomHold = 1.7 }
-        _ = try await UpdateSettingsTool().run(arguments: ["padding": 100, "captionPosition": "top"], context: context, progress: { _ in })
-        check(box.project!.settings.padding == 100 && box.project!.settings.resolvedCaptionStyle.position == .top && box.project!.settings.zoomHold == 1.7, "both interleaved edits survive update_settings: \(box.project!.settings)")
+        _ = try await UpdateSettingsTool().run(arguments: ["padding": 100], context: context, progress: { _ in })
+        check(box.project!.settings.padding == 100 && box.project!.settings.zoomHold == 1.7, "both interleaved edits survive update_settings: \(box.project!.settings)")
         check(box.writeCount == 1, "update_settings writes once")
 
         // set_zoom_style(zoomScale + zoomHold) while another edit sets padding: one write, both survive.
@@ -906,6 +974,7 @@ struct AIAssistantTests {
         private var stopInFlight: Task<Void, Never>?
         var projects: [RecordingProject] = []
         var openID: UUID?
+        var selectedEditorZoomID: UUID?
         var closeCount = 0
         var tracks: [AIMusicTrack] = []
         /// Seconds recorded so far, reported while `.recording`.
@@ -1245,6 +1314,11 @@ struct AIAssistantTests {
         }
 
         /// Like StudioModel: the editor is saved and closed, then the new project opens.
+        func importVoiceover(from url: URL, projectID: UUID) async throws -> VoiceoverClip {
+            imported.append(url)
+            return VoiceoverClip(title: url.deletingPathExtension().lastPathComponent, filePath: url.path, sourceDuration: 6)
+        }
+
         func importVideo(from url: URL, title: String?) async throws -> RecordingProject {
             try newProject(from: url, title: title ?? url.deletingPathExtension().lastPathComponent, duration: 8)
         }
@@ -1584,6 +1658,32 @@ struct AIAssistantTests {
         check(box.project!.settings == settings, "failed calls change nothing")
         _ = try await SetZoomStyleTool().run(arguments: ["autoZoomEnabled": "no"], context: context, progress: { _ in })
         check(!box.project!.settings.autoZoomEnabled, "automatic zooms can be turned off")
+
+        // The API uses the same real hold and speed semantics as the Inspector.
+        var legacy = project
+        legacy.settings.zoomEaseIn = 0.42
+        legacy.settings.zoomHold = 0.9
+        legacy.settings.zoomEaseOut = 0.52
+        let automatic = ZoomSegment(start: 1, end: 2.52, targetX: 0.5, targetY: 0.5, scale: 1.75)
+        let manual = ZoomSegment(start: 5, end: 6, targetX: 0.3, targetY: 0.4, scale: 2.2, kind: .manual)
+        legacy.zoomSegments = [automatic, manual]
+        box.project = legacy
+        let manualTiming = ZoomTiming.resolve(manual, settings: legacy.settings)
+        _ = try await SetZoomStyleTool().run(arguments: ["zoomEaseIn": 0.8], context: context, progress: { _ in })
+        let slowed = box.project!
+        check(abs(ZoomTiming.resolve(slowed.zoomSegments[0], settings: slowed.settings).hold - 0.58) < 1e-9,
+              "MCP incoming speed preserves the existing full-zoom hold")
+        _ = try await SetZoomStyleTool().run(arguments: ["zoomEaseIn": 0.7, "zoomHold": 1.4, "zoomEaseOut": 0.8], context: context, progress: { _ in })
+        let paced = box.project!
+        let timing = ZoomTiming.resolve(paced.zoomSegments[0], settings: paced.settings)
+        check(abs(timing.easeIn - 0.7) < 1e-9 && abs(timing.hold - 1.4) < 1e-9 && abs(timing.easeOut - 0.8) < 1e-9,
+              "MCP holds for the requested readable duration after the incoming transition")
+        check(ZoomTiming.resolve(paced.zoomSegments[1], settings: paced.settings) == manualTiming
+              && paced.zoomSegments[1].id == manual.id && paced.zoomSegments[1].start == manual.start
+              && paced.zoomSegments[1].end == manual.end && paced.zoomSegments[1].scale == manual.scale,
+              "MCP timing changes preserve manual cue placement and inherited timing")
+        _ = try await SetZoomStyleTool().run(arguments: ["zoomEaseIn": 0.7, "zoomHold": 1.4, "zoomEaseOut": 0.8], context: context, progress: { _ in })
+        check(box.project == paced, "repeating the same MCP pacing call is idempotent")
     }
 
     @MainActor

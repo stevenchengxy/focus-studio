@@ -33,6 +33,12 @@ extension ProjectStore {
             project.videoTransitions = clipped.transitions
             project.videoSourceDuration = clipped.sourceDuration
             project.duration = clipped.duration
+            project.regionEffects = original.regionEffects.map {
+                RegionEffectRemapping.clipped($0, from: videoTimeline, keeping: edit, to: clipped)
+            }
+        }
+        guard (project.regionEffects?.count ?? 0) <= 128 else {
+            throw DemoVideoTimelineError.invalidOperation("A project supports up to 128 local highlights. Remove a highlight before creating this cut.")
         }
         let originalDirectory = projectsDirectory.appendingPathComponent(original.id.uuidString, isDirectory: true)
         func copyAsset(_ path: String?, stem: String) throws -> String? {
@@ -46,6 +52,11 @@ extension ProjectStore {
         }
         project.settings.backgroundImagePath = try copyAsset(project.settings.backgroundImagePath, stem: "background")
         if var audio = project.settings.productDemoAudio {
+            audio.voiceovers = try audio.voiceovers?.map { clip in
+                var copy = clip
+                copy.filePath = try copyAsset(clip.filePath, stem: "voiceover-" + clip.id.uuidString.lowercased()) ?? clip.filePath
+                return copy
+            }
             audio.backgroundMusicPath = try copyAsset(audio.backgroundMusicPath, stem: "background-music")
             audio.clickSoundPath = try copyAsset(audio.clickSoundPath, stem: "click-sound")
             audio.zoomTransitionSoundPath = try copyAsset(audio.zoomTransitionSoundPath, stem: "zoom-sound")

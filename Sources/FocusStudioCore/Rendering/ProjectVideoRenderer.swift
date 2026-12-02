@@ -14,6 +14,10 @@ public struct RenderGeometry: Hashable, Sendable {
     }
 }
 
+/// A gate uses this marker when a complete temporary export must survive an
+/// uncertain remote commit, for recovery with the same reservation.
+public protocol PreservesCompletedExport: Error { }
+
 /// Metadata describing a completed export.
 public struct VideoExportResult: Hashable, Sendable {
     public let outputURL: URL
@@ -92,14 +96,14 @@ public enum ProjectVideoRenderer {
         let sourceWidth = max(1, visibleSourceRect.width)
         let sourceHeight = max(1, visibleSourceRect.height)
         let sourceRatio = Double(sourceWidth) / Double(sourceHeight)
-        let canvasRatio = project.settings.aspectRatio.ratio ?? sourceRatio
+        let canvasRatio = project.settings.resolvedCanvasAspectRatio.ratio ?? sourceRatio
 
         let width = evenPixelCount(project.settings.exportWidth, minimum: 320, maximum: 7_680)
         let rawHeight = Int((Double(width) / max(0.01, canvasRatio)).rounded())
         let height = evenPixelCount(rawHeight, minimum: 180, maximum: 7_680)
         let outputSize = CGSize(width: width, height: height)
 
-        let requestedPadding = project.settings.padding.isFinite ? project.settings.padding : 0
+        let requestedPadding = project.settings.resolvedFramePadding.isFinite ? project.settings.resolvedFramePadding : 0
         let maxPadding = max(0, min(outputSize.width, outputSize.height) / 2 - 2)
         let padding = requestedPadding.clamped(to: 0...maxPadding)
         let available = CGRect(
@@ -254,7 +258,7 @@ public enum ProjectVideoRenderer {
         var includesAudio = false
         var audioMixParameters: [AVAudioMixInputParameters] = []
         let audioSettings = project.settings.resolvedProductDemoAudio
-        let sourceAudioVolume = sanitizedVolume(audioSettings.sourceAudioVolume)
+        let sourceAudioVolume = Float(audioSettings.sourceAudioVolume.isFinite ? audioSettings.sourceAudioVolume.clamped(to: 0...2) : 1)
         let audioSources: [(assetID: UUID?, asset: AVURLAsset, videoRange: CMTimeRange)] =
             [(nil, sourceAsset, sourceVideoTimeRange)]
             + timeline.mediaAssets.compactMap { media in
@@ -293,6 +297,32 @@ public enum ProjectVideoRenderer {
           }
         }
 
+        let voiceovers = audioSettings.voiceovers ?? []
+        for voice in voiceovers where voice.isEnabled && voice.volume > 0 && voice.timelineStart < duration {
+            _ = try voice.validated()
+            let url = try resolveAudioURL(path: voice.filePath, relativeTo: sourceURL.deletingLastPathComponent())
+            let asset = AVURLAsset(url: url)
+            guard let sourceTrack = try await asset.loadTracks(withMediaType: .audio).first else {
+                throw ProjectRenderError.audioAssetHasNoAudioTrack(url)
+            }
+            let available = try await sourceTrack.load(.timeRange)
+            let length = min(voice.duration, duration - voice.timelineStart)
+            let selected = CMTimeRange(start: available.start + CMTime(seconds: voice.sourceStart, preferredTimescale: 60_000),
+                                       duration: CMTime(seconds: length, preferredTimescale: 60_000))
+            guard selected.end.seconds <= available.end.seconds + 0.002 else {
+                throw ProjectRenderError.invalidAudioDuration(url)
+            }
+            guard let track = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                throw ProjectRenderError.couldNotCreateCompositionTrack(.audio)
+            }
+            try track.insertTimeRange(selected, of: sourceTrack,
+                                      at: CMTime(seconds: voice.timelineStart, preferredTimescale: 60_000))
+            audioMixParameters.append(musicMixParameters(for: track, duration: length,
+                volume: Float(voice.volume), fadeIn: voice.fadeIn, fadeOut: voice.fadeOut,
+                offset: voice.timelineStart))
+            includesAudio = true
+        }
+
         if let backgroundMusicPath = normalizedPath(audioSettings.backgroundMusicPath) {
             let musicURL = try? resolveAudioURL(
                 path: backgroundMusicPath,
@@ -309,7 +339,8 @@ public enum ProjectVideoRenderer {
                     duration: duration,
                     volume: sanitizedVolume(audioSettings.backgroundMusicVolume),
                     fadeIn: sanitizedDuration(audioSettings.backgroundMusicFadeIn),
-                    fadeOut: sanitizedDuration(audioSettings.backgroundMusicFadeOut)
+                    fadeOut: sanitizedDuration(audioSettings.backgroundMusicFadeOut),
+                    voiceovers: voiceovers, duckLevel: audioSettings.voiceoverDuckingLevel
                 )
                 audioMixParameters.append(parameters)
                 includesAudio = true
@@ -453,7 +484,8 @@ public enum ProjectVideoRenderer {
     public static func export(
         project: RecordingProject,
         to outputURL: URL,
-        progress: (@Sendable (Double) -> Void)? = nil
+        progress: (@Sendable (Double) -> Void)? = nil,
+        beforePublish: (@Sendable (URL) async throws -> Void)? = nil
     ) async throws -> VideoExportResult {
         guard outputURL.pathExtension.lowercased() == "mp4" else {
             throw ProjectRenderError.outputMustBeMP4(outputURL)
@@ -474,14 +506,22 @@ public enum ProjectVideoRenderer {
         session.audioMix = prepared.audioMix
         session.shouldOptimizeForNetworkUse = true
 
+        var authorizedCompletedFile = false
         do {
             try await runExportSession(session, to: temporaryURL, as: .mp4, progress: progress)
+            try Task.checkCancellation()
+            try await beforePublish?(temporaryURL)
+            authorizedCompletedFile = beforePublish != nil
             if FileManager.default.fileExists(atPath: outputURL.path) {
                 _ = try FileManager.default.replaceItemAt(outputURL, withItemAt: temporaryURL)
             } else {
                 try FileManager.default.moveItem(at: temporaryURL, to: outputURL)
             }
         } catch {
+            if error is any PreservesCompletedExport { throw error }
+            if authorizedCompletedFile {
+                throw ProjectRenderError.exportFailed("The completed video could not be moved to its destination. Recover it at \(temporaryURL.path). \(error.localizedDescription)")
+            }
             try? FileManager.default.removeItem(at: temporaryURL)
             // AVFoundation throws CancellationError for a cancelled task; any
             // other error it reports after a cancel is the cancel as well.
@@ -585,50 +625,17 @@ public enum ProjectVideoRenderer {
     }
 
     private static func musicMixParameters(
-        for track: AVCompositionTrack,
-        duration: Double,
-        volume: Float,
-        fadeIn: Double,
-        fadeOut: Double
+        for track: AVCompositionTrack, duration: Double, volume: Float,
+        fadeIn: Double, fadeOut: Double, offset: Double = 0,
+        voiceovers: [VoiceoverClip] = [], duckLevel: Double? = nil
     ) -> AVMutableAudioMixInputParameters {
         let parameters = AVMutableAudioMixInputParameters(track: track)
-        let total = max(0, duration)
-        var effectiveFadeIn = min(fadeIn, total)
-        var effectiveFadeOut = min(fadeOut, total)
-        if effectiveFadeIn + effectiveFadeOut > total,
-           effectiveFadeIn + effectiveFadeOut > 0 {
-            let scale = total / (effectiveFadeIn + effectiveFadeOut)
-            effectiveFadeIn *= scale
-            effectiveFadeOut *= scale
-        }
-
-        if effectiveFadeIn > 0 {
-            parameters.setVolumeRamp(
-                fromStartVolume: 0,
-                toEndVolume: volume,
-                timeRange: CMTimeRange(
-                    start: .zero,
-                    duration: CMTime(seconds: effectiveFadeIn, preferredTimescale: 600)
-                )
-            )
-        } else {
-            parameters.setVolume(volume, at: .zero)
-        }
-
-        let fadeOutStart = max(effectiveFadeIn, total - effectiveFadeOut)
-        parameters.setVolume(
-            volume,
-            at: CMTime(seconds: fadeOutStart, preferredTimescale: 600)
-        )
-        if effectiveFadeOut > 0 {
-            parameters.setVolumeRamp(
-                fromStartVolume: volume,
-                toEndVolume: 0,
-                timeRange: CMTimeRange(
-                    start: CMTime(seconds: fadeOutStart, preferredTimescale: 600),
-                    duration: CMTime(seconds: effectiveFadeOut, preferredTimescale: 600)
-                )
-            )
+        let points = VoiceoverMix.musicEnvelope(duration: duration, volume: Double(volume),
+            fadeIn: fadeIn, fadeOut: fadeOut, voiceovers: voiceovers, duckLevel: duckLevel)
+        for (a, b) in zip(points, points.dropFirst()) where b.time > a.time {
+            parameters.setVolumeRamp(fromStartVolume: Float(a.gain), toEndVolume: Float(b.gain),
+                timeRange: CMTimeRange(start: CMTime(seconds: offset + a.time, preferredTimescale: 60_000),
+                                      duration: CMTime(seconds: b.time - a.time, preferredTimescale: 60_000)))
         }
         return parameters
     }
@@ -933,12 +940,13 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
     private let project: RecordingProject
     private let geometry: RenderGeometry
     private let cursorGraphics: CursorGraphicSet
+    private let regionCompositor: RegionEffectCompositor
     private let interactions: InteractionTraceResolution
     private let sortedCursorSamples: [CursorSample]
-    private let cursorSampleTimes: [Double]
     private let cursorMotionTimes: [Double]
     /// Dense, smoothed and click-anchored path used for every style but `.none`.
     private let renderCursorSamples: [CursorSample]
+    private let interpolateCursor: Bool
     private let cursorKindChangeIndices: [Int]
     /// Camera drift after the pointer while zoomed in; empty when disabled.
     private let followOffsets: [CursorFollow.Sample]
@@ -957,11 +965,6 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
     private let backgroundImage: CIImage?
     private let sourceCropInsets: SourceCropInsets
     private let visibleSourceReferenceWidth: Double
-    /// Enabled chapters in playback order; numbering matches the SRT export.
-    private let captionChapters: [DemoChapter]
-    private let captionStyle: CaptionStyle
-    /// Caption pills rasterized once per chapter for this canvas and style.
-    private let captionArtwork: [UUID: CIImage]
     // These Core Image graphs depend only on project settings, not frame time.
     // Set them before the renderer is shared with AVFoundation's frame callbacks.
     private var staticBackground = CIImage(color: .clear)
@@ -973,6 +976,7 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
         self.project = project
         self.geometry = geometry
         self.cursorGraphics = cursorGraphics
+        self.regionCompositor = RegionEffectCompositor(project: project)
         let interactions = project.resolvedInteractions
         self.interactions = interactions
         let sourceCropInsets = project.settings.sourceCropInsets?.sanitized ?? SourceCropInsets()
@@ -985,14 +989,16 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
             .filter { $0.time.isFinite && $0.x.isFinite && $0.y.isFinite }
             .sorted { $0.time < $1.time }
         self.sortedCursorSamples = cursorSamples
-        self.cursorSampleTimes = cursorSamples.map(\.time)
         self.cursorMotionTimes = cursorSamples.indices.compactMap { index in
             guard index > 0 else { return cursorSamples[index].time }
             let lhs = cursorSamples[index - 1]
             let rhs = cursorSamples[index]
             return abs(lhs.x - rhs.x) + abs(lhs.y - rhs.y) > 0.0005 ? rhs.time : nil
         }
-        let smoothingSigma = CursorMotion.smoothingSigma(for: project.settings.cursorAnimation)
+        let embedded = project.interactionTrace?.source == .execution && project.interactionTrace?.cursorDisplayMode == .embedded
+        let visibleCursorAnimation = embedded ? CursorAnimationStyle.none : project.settings.cursorAnimation
+        self.interpolateCursor = visibleCursorAnimation != .none
+        let smoothingSigma = CursorMotion.smoothingSigma(for: visibleCursorAnimation)
         if project.interactionTrace?.source == .execution {
             self.renderCursorSamples = interactions.renderedCursorSamples(sigma: smoothingSigma)
         } else if !(project.editCutTimes ?? []).isEmpty {
@@ -1060,40 +1066,32 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
         // Durations are literal seconds in both editor and rendered output.
         // Animation style changes the curve, never secretly rescales its timing.
         self.timelineSettings = project.settings
-        let croppedCursorPath = self.renderCursorSamples.compactMap { sample -> CursorSample? in
-            guard let point = sourceCropInsets.croppedPoint(x: sample.x, y: sample.y) else { return nil }
-            return CursorSample(time: sample.time, x: point.x, y: point.y, cursorKind: sample.cursorKind)
-        }
-        // Pointer pixels can already be embedded in a browser recording. The
-        // same measured trace still drives the camera without a second arrow.
         if project.interactionTrace?.source == .execution {
+            // Embedded cursor pixels follow the observed input, even if the user selected
+            // an easing style for the separately drawn overlay.
+            var followSettings = project.settings
+            followSettings.cursorAnimation = visibleCursorAnimation
             self.followOffsets = InteractionCursorFollow.offsets(
-                duration: project.duration,
-                segments: zoomSegments,
-                settings: project.settings,
-                cursor: croppedCursorPath,
-                strength: project.settings.resolvedZoomFollowsCursor,
+                duration: project.duration, segments: zoomSegments, settings: followSettings,
+                cursor: self.renderCursorSamples,
+                strength: project.settings.resolvedZoomFollowsCursor, sourceCrop: sourceCropInsets,
                 discontinuities: interactions.discontinuityTimes,
                 cursorIsAvailable: { interactions.cursorIsAvailable(at: $0) }
             )
+        } else if !project.settings.resolvedShowCursor {
+            self.followOffsets = []
         } else if !(project.editCutTimes ?? []).isEmpty {
-            self.followOffsets = project.settings.resolvedShowCursor
-                ? EditedTimelineMotion.followOffsets(
-                    duration: project.duration, segments: zoomSegments,
-                    settings: project.settings, cursor: croppedCursorPath,
-                    strength: project.settings.resolvedZoomFollowsCursor,
-                    cutTimes: project.editCutTimes ?? []
-                ) : []
+            self.followOffsets = EditedTimelineMotion.followOffsets(
+                duration: project.duration, segments: zoomSegments, settings: project.settings,
+                cursor: self.renderCursorSamples, strength: project.settings.resolvedZoomFollowsCursor,
+                cutTimes: project.editCutTimes ?? [], sourceCrop: sourceCropInsets
+            )
         } else {
-            self.followOffsets = project.settings.resolvedShowCursor
-                ? CursorFollow.offsets(
-                    duration: project.duration,
-                    segments: zoomSegments,
-                    settings: project.settings,
-                    cursor: croppedCursorPath,
-                    strength: project.settings.resolvedZoomFollowsCursor
-                )
-                : []
+            self.followOffsets = CursorFollow.offsets(
+                duration: project.duration, segments: zoomSegments, settings: project.settings,
+                cursor: self.renderCursorSamples, strength: project.settings.resolvedZoomFollowsCursor,
+                sourceCrop: sourceCropInsets
+            )
         }
         self.primaryColor = CIColor(hex: project.settings.backgroundColor)
             ?? CIColor(red: 0.427, green: 0.365, blue: 0.984, alpha: 1)
@@ -1105,42 +1103,22 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
                 secondary: project.settings.secondaryBackgroundColor
             )
         }
-        self.backgroundImage = Self.loadBackgroundImage(
+        self.backgroundImage = project.settings.backgroundStyle == .image ? Self.loadBackgroundImage(
             path: project.settings.backgroundImagePath,
             relativeTo: URL(fileURLWithPath: project.sourceVideoPath)
                 .deletingLastPathComponent()
-        )
-        // Captions are part of the immutable compositor state: text is drawn
-        // once here, never per frame, and the same pills feed preview and export.
-        let captionStyle = project.settings.resolvedCaptionStyle
-        self.captionStyle = captionStyle
-        let chapters = ChapterMath
-            .sanitized(project.chapters ?? [], duration: project.duration)
-            .filter(\.isEnabled)
-        self.captionChapters = chapters
-        var captionArtwork: [UUID: CIImage] = [:]
-        for (index, chapter) in chapters.enumerated() {
-            guard let artwork = CaptionRenderer.artwork(
-                text: chapter.displayText,
-                number: captionStyle.showsChapterNumber ? index + 1 : nil,
-                canvasSize: geometry.outputSize,
-                style: captionStyle
-            ) else { continue }
-            captionArtwork[chapter.id] = CIImage(cgImage: artwork.image)
-        }
-        self.captionArtwork = captionArtwork
-
+        ) : nil
         let canvasRect = CGRect(origin: .zero, size: geometry.outputSize)
         let background = background(in: canvasRect)
         self.staticBackground = background
-        let radius = max(0, project.settings.cornerRadius)
+        let radius = max(0, project.settings.resolvedFrameCornerRadius)
             .clamped(to: 0...min(geometry.screenFrame.width, geometry.screenFrame.height) / 2)
         let mask = roundedRectangleMask(frame: geometry.screenFrame, radius: radius)
         self.staticScreenMask = mask
         let transparent = CIImage(color: .clear).cropped(to: canvasRect)
         self.staticTransparentCanvas = transparent
-        if project.settings.shadow > 0 {
-            let strength = project.settings.shadow.clamped(to: 0...1)
+        if project.settings.resolvedFrameShadow > 0 {
+            let strength = project.settings.resolvedFrameShadow.clamped(to: 0...1)
             let blurRadius = max(4, 32 * strength)
             let shadowMask = mask
                 .transformed(by: CGAffineTransform(translationX: 0, y: -10 * strength))
@@ -1183,9 +1161,16 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
         let zoom = zoomState(at: seconds)
         let sourceSize = sourceCropRect.size
         let zoomScale = max(1, zoom.scale)
+        var protectedHotspot: CGPoint?
+        if zoom.rotationRadians != 0 || zoom.offsetX != 0 || zoom.offsetY != 0 {
+            let follow = CursorFollow.offset(at: seconds, samples: followOffsets)
+            if abs(follow.dx) + abs(follow.dy) > 0.00001, let pointer = cursorPosition(at: seconds) {
+                protectedHotspot = sourceCropInsets.croppedPoint(x: pointer.x, y: pointer.y)
+            }
+        }
         let camera = ZoomFrameTransform(
-            state: zoom,
-            width: Double(sourceSize.width), height: Double(sourceSize.height)
+            state: zoom, width: Double(sourceSize.width), height: Double(sourceSize.height),
+            keepingVisible: protectedHotspot
         )
         let zoomedSource = croppedSource
             .transformed(by: camera.affineTransform)
@@ -1250,15 +1235,22 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
             ]
         )
 
-        if project.settings.showClickRing,
-           let clickRing = clickRingLayer(at: seconds, camera: camera, canvasRect: canvasRect) {
-            screenLayer = clickRing.composited(over: screenLayer)
-        }
-        // Feedback sits beneath the pointer so a bright ring never obscures the
-        // cursor's hotspot or the I-beam while typing.
+        var overlays = project.settings.showClickRing
+            ? clickRingLayers(at: seconds, camera: camera, canvasRect: canvasRect) : []
+        // Feedback sits beneath the pointer. Region effects route each layer by
+        // its hotspot, retaining only one arrow and one click ring per event.
         if let pointer = cursorLayer(at: seconds, camera: camera, canvasRect: canvasRect) {
-            screenLayer = pointer.composited(over: screenLayer)
+            overlays.append(pointer)
         }
+        let sourceToCanvas = CGAffineTransform(translationX: -sourceCropRect.minX,
+                                               y: -sourceCropRect.minY)
+            .concatenating(camera.affineTransform)
+            .concatenating(CGAffineTransform(scaleX: placementScale, y: placementScale))
+            .concatenating(CGAffineTransform(translationX: geometry.screenFrame.minX,
+                                              y: geometry.screenFrame.minY))
+        screenLayer = regionCompositor.render(image: screenLayer, overlays: overlays,
+            at: seconds, sourceSize: sourceExtent.size, sourceToCanvas: sourceToCanvas,
+            screenFrame: geometry.screenFrame)
 
         screenLayer = screenLayer.applyingFilter(
             "CIBlendWithMask",
@@ -1267,13 +1259,7 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
                 kCIInputMaskImageKey: screenMask
             ]
         )
-        var composed = screenLayer.composited(over: canvas)
-        // The chapter caption sits above everything, including the padding,
-        // so it stays legible over any zoom, cursor or background.
-        if let caption = captionLayer(at: seconds, canvasRect: canvasRect) {
-            composed = caption.composited(over: composed)
-        }
-        return composed.cropped(to: canvasRect)
+        return screenLayer.composited(over: canvas).cropped(to: canvasRect)
     }
 
     /// Imported footage and stills use authored zooms on their own pixels,
@@ -1305,47 +1291,32 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
             .cropped(to: CGRect(origin: .zero, size: source.size))
             .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             .transformed(by: CGAffineTransform(translationX: frame.minX, y: frame.minY))
-        let radius = max(0, project.settings.cornerRadius)
+        let radius = max(0, project.settings.resolvedFrameCornerRadius)
             .clamped(to: 0...min(frame.width, frame.height) / 2)
         let mask = roundedRectangleMask(frame: frame, radius: radius)
         let transparent = staticTransparentCanvas
-        let layer = image.applyingFilter("CIBlendWithMask", parameters: [
+        var layer = image.applyingFilter("CIBlendWithMask", parameters: [
             kCIInputBackgroundImageKey: transparent,
             kCIInputMaskImageKey: mask
         ])
-        canvas = layer.composited(over: canvas)
-        if let caption = captionLayer(at: seconds, canvasRect: canvasRect) {
-            canvas = caption.composited(over: canvas)
-        }
-        return canvas.cropped(to: canvasRect)
-    }
-
-    private func captionLayer(at seconds: Double, canvasRect: CGRect) -> CIImage? {
-        guard let chapter = ChapterMath.activeChapter(at: seconds, chapters: captionChapters),
-              let artwork = captionArtwork[chapter.id] else { return nil }
-        let opacity = ChapterMath.opacity(at: seconds, chapter: chapter)
-        guard opacity > 0.001 else { return nil }
-        let size = artwork.extent.size
-        let padding = canvasRect.height * 0.06
-        let x = ((canvasRect.width - size.width) / 2).rounded()
-        let y: CGFloat
-        switch captionStyle.position {
-        case .bottom:
-            y = padding.rounded()
-        case .top:
-            y = (canvasRect.height - padding - size.height).rounded()
-        }
-        var layer = artwork.transformed(by: CGAffineTransform(translationX: x, y: y))
-        if opacity < 0.999 {
-            layer = layer.applyingFilter("CIColorMatrix", parameters: [
-                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: opacity)
+        let sourceToCanvas = camera.affineTransform
+            .concatenating(CGAffineTransform(scaleX: scale, y: scale))
+            .concatenating(CGAffineTransform(translationX: frame.minX, y: frame.minY))
+        layer = regionCompositor.render(image: layer, overlays: [], at: seconds,
+            sourceSize: source.size, sourceToCanvas: sourceToCanvas, screenFrame: frame)
+            .applyingFilter("CIBlendWithMask", parameters: [
+                kCIInputBackgroundImageKey: transparent, kCIInputMaskImageKey: mask
             ])
-        }
-        return layer.cropped(to: canvasRect)
+        canvas = layer.composited(over: canvas)
+        return canvas.cropped(to: canvasRect)
     }
 
     private func background(in rect: CGRect) -> CIImage {
         switch project.settings.backgroundStyle {
+        case .none:
+            // MP4 is opaque. This is only exposed by mismatched imported media
+            // or camera transforms; the original recording fills the canvas.
+            return CIImage(color: .black).cropped(to: rect)
         case .solid:
             return CIImage(color: primaryColor).cropped(to: rect)
         case .gradient:
@@ -1436,7 +1407,8 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
     private static func loadBackgroundImage(path: String?, relativeTo directory: URL) -> CIImage? {
         guard let rawPath = path?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawPath.isEmpty else { return nil }
-        let expandedPath = NSString(string: rawPath).expandingTildeInPath
+        let expandedPath = BackgroundCatalog.bundled?.resolveStoredImage(rawPath)?.path
+            ?? NSString(string: rawPath).expandingTildeInPath
         let url: URL
         if let parsed = URL(string: expandedPath), parsed.isFileURL {
             url = parsed
@@ -1490,7 +1462,7 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
         return (filter.outputImage ?? CIImage(color: .white)).cropped(to: frame)
     }
 
-    private func cursorLayer(at seconds: Double, camera: ZoomFrameTransform, canvasRect: CGRect) -> CIImage? {
+    private func cursorLayer(at seconds: Double, camera: ZoomFrameTransform, canvasRect: CGRect) -> RegionEffectOverlay? {
         guard project.resolvedCursorOverlayVisible,
               let sourcePosition = cursorPosition(at: seconds),
               let croppedPosition = sourceCropInsets.croppedPoint(
@@ -1511,7 +1483,7 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
             y: geometry.screenFrame.maxY - point.y * geometry.screenFrame.height
         )
         let sourceReferenceScale = geometry.screenFrame.width / CGFloat(visibleSourceReferenceWidth)
-        let baseScale = max(0.5, sourceReferenceScale) * max(0.1, project.settings.cursorScale)
+        let baseScale = max(0.5, sourceReferenceScale) * project.settings.resolvedCursorScale
             * cursorPressScale(at: seconds)
         let opacity = cursorOpacity(at: seconds)
         func placed(_ graphic: CursorArtwork.Graphic, scaleMultiplier: CGFloat, alpha: Double) -> CIImage {
@@ -1532,9 +1504,8 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
                 ])
                 .cropped(to: canvasRect)
         }
-        // A shape change (arrow ↔ I-beam over an input) cross-fades with a small
-        // scale pop instead of swapping on one frame, which also hides flicker
-        // from rapid focus changes.
+        // Shape transitions are resolved independently from click feedback.
+        // Crossing a link must not pulse the pointer size or move its hot spot.
         let transition = CursorMotion.kindTransition(
             at: seconds,
             samples: sortedCursorSamples,
@@ -1548,23 +1519,19 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
               transition.from != transition.to,
               previous.image !== current.image
         else {
-            return placed(current, scaleMultiplier: 1, alpha: 1)
+            return RegionEffectOverlay(image: placed(current, scaleMultiplier: 1, alpha: 1), anchor: canvasPoint)
         }
-        // "None" means the pointer never changes size, shape swaps included.
-        let pop: CGFloat = project.settings.resolvedClickAnimation.resolvedPressStyle == .none
-            ? 1
-            : CGFloat(0.9 + 0.1 * transition.progress)
-        let incoming = placed(current, scaleMultiplier: pop, alpha: transition.progress)
+        let incoming = placed(current, scaleMultiplier: 1, alpha: transition.progress)
         let outgoing = placed(previous, scaleMultiplier: 1, alpha: 1 - transition.progress)
-        return incoming.composited(over: outgoing)
+        return RegionEffectOverlay(image: incoming.composited(over: outgoing), anchor: canvasPoint)
     }
 
-    private func clickRingLayer(at seconds: Double, camera: ZoomFrameTransform, canvasRect: CGRect) -> CIImage? {
+    private func clickRingLayers(at seconds: Double, camera: ZoomFrameTransform, canvasRect: CGRect) -> [RegionEffectOverlay] {
         let settings = project.settings.resolvedClickAnimation
         let color = CIColor(hex: settings.colorHex) ?? CIColor(red: 0.545, green: 0.482, blue: 1)
         let outputScale = min(canvasRect.width, canvasRect.height) / 1080
         var clickIndex = insertionIndex(atOrBefore: seconds, times: clickTimes)
-        var result: CIImage?
+        var result: [RegionEffectOverlay] = []
         while clickIndex >= 0 {
             let click = sortedClicks[clickIndex]
             let age = seconds - click.time
@@ -1595,7 +1562,7 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
                         "inputAVector": CIVector(x: 0, y: 0, z: 0, w: layer.opacity),
                     ])
                     .cropped(to: canvasRect)
-                result = result.map { image.composited(over: $0) } ?? image
+                result.append(RegionEffectOverlay(image: image, anchor: canvasPoint))
             }
             clickIndex -= 1
         }
@@ -1624,16 +1591,8 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
 
     private func cursorPosition(at seconds: Double) -> CursorSample? {
         guard interactions.cursorIsAvailable(at: seconds) else { return nil }
-        guard let first = sortedCursorSamples.first else { return nil }
-        if project.settings.cursorAnimation == .none {
-            // Raw samples, held until the next one: the pointer teleports as recorded.
-            if seconds <= first.time { return first }
-            let lowerIndex = insertionIndex(atOrBefore: seconds, times: cursorSampleTimes)
-            return lowerIndex >= 0 ? sortedCursorSamples[lowerIndex] : first
-        }
-        // Monotone Hermite interpolation over the dense smoothed path keeps
-        // velocity continuous between the 120 Hz samples.
-        return TimelineMath.cursorPosition(at: seconds, samples: renderCursorSamples)
+        return TimelineMath.cursorPosition(at: seconds, samples: renderCursorSamples,
+                                           interpolate: interpolateCursor)
     }
 
     private func cursorOpacity(at seconds: Double) -> Double {
@@ -1672,7 +1631,7 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
             settings: timelineSettings
         )
         guard !followOffsets.isEmpty, zoom.scale > 1 else { return zoom }
-        // Drift after the pointer, then re-clamp so the source edge stays hidden.
+        // Interpolated follow samples must still fit the current frame during a zoom.
         let offset = CursorFollow.offset(at: seconds, samples: followOffsets)
         let halfVisible = 0.5 / zoom.scale
         zoom.centerX = (zoom.centerX + offset.dx).clamped(to: halfVisible...(1 - halfVisible))

@@ -11,6 +11,7 @@ struct LibraryView: View {
     @State private var confirmsDeletion = false
     @State private var trashedCount: Int?
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var orderedIDs: [UUID] { model.projects.map(\.id) }
     private var selectedProjects: [RecordingProject] {
@@ -31,14 +32,13 @@ struct LibraryView: View {
                 Text("Focus Studio")
                     .font(.system(size: 17, weight: .semibold))
                 Spacer()
-                AppLanguageMenu()
-                    .foregroundStyle(StudioTheme.secondaryText)
+                StudioSettingsButton(accessibilityIdentifier: "library.settings")
                 Button {
                     openWindow(id: AssistantWindow.id)
                 } label: {
                     Label("AI Assistant", systemImage: "sparkles")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(AssistantControlButtonStyle())
                 .foregroundStyle(StudioTheme.purple)
                 .font(.system(size: 12, weight: .semibold))
                 .help("Open the AI assistant")
@@ -69,9 +69,6 @@ struct LibraryView: View {
                             Text("Make every click easy to follow.")
                                 .font(.system(size: 34, weight: .bold, design: .rounded))
                                 .tracking(-0.8)
-                            Text("Record. Edit. Export.")
-                                .font(.system(size: 14))
-                                .foregroundStyle(StudioTheme.secondaryText)
 
                             HStack(spacing: 10) {
                                 Button {
@@ -86,32 +83,16 @@ struct LibraryView: View {
                                 } label: {
                                     Label("New recording", systemImage: "record.circle")
                                 }
-                                .buttonStyle(.plain)
-                                .font(.system(size: 13, weight: .semibold))
-                                .frame(height: 34)
-                                .padding(.horizontal, 14)
-                                .background(Color.white.opacity(0.065))
-                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                        .stroke(StudioTheme.line, lineWidth: 1)
-                                )
+                                .buttonStyle(LibrarySecondaryButtonStyle())
 
                                 Button {
-                                    withAnimation { scroll.scrollTo("sharedMedia", anchor: .top) }
+                                    withAnimation(reduceMotion ? nil : StudioMotion.selection) {
+                                        scroll.scrollTo("sharedMedia", anchor: .top)
+                                    }
                                 } label: {
                                     Label("Media library", systemImage: "square.stack.3d.up")
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .frame(height: 34)
-                                        .padding(.horizontal, 14)
                                 }
-                                .buttonStyle(.plain)
-                                .background(Color.white.opacity(0.065))
-                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                        .stroke(StudioTheme.line, lineWidth: 1)
-                                )
+                                .buttonStyle(LibrarySecondaryButtonStyle())
 
                             }
                             .padding(.top, 5)
@@ -131,24 +112,27 @@ struct LibraryView: View {
                                 .frame(width: 280, height: 168)
                                 .rotationEffect(.degrees(-3))
                             RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                .fill(Color(red: 0.055, green: 0.06, blue: 0.07))
+                                .fill(StudioTheme.heroScreen)
                                 .frame(width: 236, height: 132)
-                                .shadow(color: .black.opacity(0.35), radius: 16, y: 10)
+                                .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                    .strokeBorder(StudioTheme.glassEdge, lineWidth: 1))
+                                .shadow(color: StudioTheme.heroShadow, radius: 16, y: 10)
                                 .overlay {
                                     Image(systemName: "cursorarrow.motionlines")
                                         .font(.system(size: 52, weight: .light))
-                                        .foregroundStyle(.white.opacity(0.78))
+                                        .foregroundStyle(StudioTheme.heroGlyph)
                                 }
                         }
                         .padding(.trailing, 24)
                     }
                     .padding(32)
-                    .background(StudioTheme.panelRaised)
+                    .background(StudioTheme.heroSurface)
                     .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 22, style: .continuous)
-                            .stroke(StudioTheme.line, lineWidth: 1)
+                            .stroke(StudioTheme.glassEdge, lineWidth: 1)
                     )
+                    .shadow(color: StudioTheme.panelShadow, radius: 18, y: 10)
 
                     GlobalMediaLibrarySection(
                         assets: model.globalMediaAssets,
@@ -356,6 +340,44 @@ struct LibrarySelectionActions: View {
     }
 }
 
+/// Quiet feedback for the two secondary home actions. Animation runs only
+/// while the pointer or press state changes.
+private struct LibrarySecondaryButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var hovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 13, weight: .semibold))
+            .frame(height: 36)
+            .padding(.horizontal, 14)
+            .background(configuration.isPressed ? StudioTheme.controlPressed : StudioTheme.controlFill,
+                        in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(hovering && isEnabled
+                            ? AnyShapeStyle(StudioTheme.purple.opacity(0.35))
+                            : AnyShapeStyle(StudioTheme.glassEdge), lineWidth: 1)
+            }
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
+            .opacity(isEnabled ? 1 : 0.45)
+            .onHover { hovering = $0 }
+            .animation(reduceMotion ? nil : StudioMotion.hover, value: hovering)
+            .animation(reduceMotion ? nil : StudioMotion.press, value: configuration.isPressed)
+    }
+}
+
+private struct LibraryCardButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.88 : 1)
+            .animation(reduceMotion ? nil : StudioMotion.press, value: configuration.isPressed)
+    }
+}
+
 private struct ProjectCard: View {
     let project: RecordingProject
     let isSelecting: Bool
@@ -371,7 +393,7 @@ private struct ProjectCard: View {
     var body: some View {
         ZStack(alignment: .top) {
             Button(action: onActivate) { content }
-                .buttonStyle(.plain)
+                .buttonStyle(LibraryCardButtonStyle())
                 .accessibilityIdentifier("library.project.\(project.id)")
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
 
@@ -398,6 +420,7 @@ private struct ProjectCard: View {
                 } label: {
                     Image(systemName: "ellipsis")
                         .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(.white)
                         .frame(width: 30, height: 30)
                         .background(Color.black.opacity(0.35))
                         .clipShape(Circle())
@@ -418,7 +441,7 @@ private struct ProjectCard: View {
                 .allowsHitTesting(false)
         }
         .animation(reduceMotion ? nil : StudioMotion.selection, value: isSelected)
-        .hoverLift()
+        .hoverLift(scale: 1.004, shadowOpacity: 0.10)
         .task(id: project.id) { posters.requestPoster(for: project) }
         .contextMenu {
             Button("Open recording", action: onOpen)
@@ -433,7 +456,7 @@ private struct ProjectCard: View {
             VStack(alignment: .leading, spacing: 0) {
                 ZStack {
                     LinearGradient(
-                        colors: [StudioTheme.purpleSoft.opacity(0.72), Color.blue.opacity(0.40)],
+                        colors: [StudioTheme.purpleTrackEnd.opacity(0.72), Color.blue.opacity(0.40)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
@@ -450,7 +473,7 @@ private struct ProjectCard: View {
                 }
                 .frame(height: 145)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .animation(StudioMotion.fade, value: posters.poster(for: project) == nil)
+                .animation(reduceMotion ? nil : StudioMotion.fade, value: posters.poster(for: project) == nil)
 
                 VStack(alignment: .leading, spacing: 5) {
                     Text(project.title)

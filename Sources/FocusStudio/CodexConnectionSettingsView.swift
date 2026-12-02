@@ -34,11 +34,7 @@ struct CodexConnectionSettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Codex connection").font(.system(size: 20, weight: .semibold))
-                    Text("Connect the AI assistant in Focus Studio.")
-                        .font(.system(size: 11)).foregroundStyle(StudioTheme.secondaryText)
-                }
+                Text("Codex connection").font(.system(size: 20, weight: .semibold))
                 Spacer()
                 if showsDoneButton {
                     Button("Done") { apiKey = ""; dismiss() }
@@ -131,7 +127,7 @@ struct CodexConnectionSettingsView: View {
                 }
             } else {
                 HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.circle").foregroundStyle(StudioTheme.yellow)
+                    Image(systemName: "exclamationmark.circle").foregroundStyle(StudioTheme.warning)
                     Text("Codex was not found on this Mac.").font(.system(size: 11))
                     Spacer()
                     Link("Install Codex", destination: URL(string: "https://learn.chatgpt.com/docs/codex/cli")!)
@@ -338,7 +334,7 @@ struct CodexConnectionSettingsView: View {
                     .foregroundStyle(StudioTheme.secondaryText).textSelection(.enabled)
             }
             if let error = director.lastErrorMessage {
-                Text(error).font(.system(size: 11)).foregroundStyle(StudioTheme.yellow)
+                Text(error).font(.system(size: 11)).foregroundStyle(StudioTheme.warning)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }

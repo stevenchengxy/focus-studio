@@ -1,0 +1,55 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1791908853827,
+      "tag": "0000_supreme_rocket_racer",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1791909188922,
+      "tag": "0001_certain_thundra",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1791984559182,
+      "tag": "0002_flawless_vulture",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1791985737391,
+      "tag": "0003_whole_rumiko_fujikawa",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1791993915187,
+      "tag": "0004_bouncy_gauntlet",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1791999251343,
+      "tag": "0005_silent_prodigy",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1792049566643,
+      "tag": "0006_slimy_thunderball",
+      "breakpoints": true
+    }
+  ]
+}

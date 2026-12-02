@@ -232,17 +232,17 @@ public struct MCPToolCatalog: Sendable {
         // Status and the library.
         MCPToolSpec(
             tool: GetStatusTool(), title: "Get status",
-            description: "Report Focus Studio's state: its version, whether it is counting down or recording (recording.elapsed: seconds recorded, paused time left out; recording.paused: whether the person paused it; recording.remaining: seconds of recording left when a duration will stop it), which project is open in the editor, how many projects the library has, which macOS permissions it holds (Screen Recording is needed to record; Accessibility and Input Monitoring give automatic zooms on clicks and typing) and the bundled music tracks with their ids for set_background_music. Call it first to check that recording will work.",
+            description: "Report Focus Studio's state: its version, whether it is counting down or recording (recording.elapsed: seconds recorded, paused time left out; recording.paused: whether the person paused it; recording.remaining: seconds of recording left when a duration will stop it), which project is open in the editor, how many projects the library has, which macOS permissions it holds (Screen Recording is needed to record; Accessibility and Input Monitoring give automatic zooms on clicks and typing) and the bundled music and background image IDs for set_background_music and set_background_image. Call it first to check that recording will work.",
             scope: .global, annotations: .reads
         ),
         MCPToolSpec(
             tool: ListProjectsTool(), title: "List projects",
-            description: "List the library's projects, newest first, each with its project_id, title, duration in seconds, source size, creation time and whether it is open in the editor. Returns 30 at a time (limit, at most 100) with the total; when has_more is true, call again with offset to page through older projects, or pass query to find projects whose title contains that text.",
+            description: "List projects newest first: project_id, title, duration (seconds), source size, creation time and editor-open state. Returns total and 30 results by default (limit ≤100). If has_more, paginate with offset. Use query to filter titles by substring.",
             scope: .global, annotations: .reads
         ),
         MCPToolSpec(
             tool: GetProjectTool(), title: "Get project",
-            description: "Read a project without opening it: title, duration, look, audio and export settings; available zoom_motion_presets and the first 70 zooms with ID, time and motion_preset; chapters and sampled clicks/typing. Counts report full totals. Coordinates are 0–1 from top-left; times are seconds.",
+            description: "Read a project without opening it. selected_zoom_id is the editor selection (null if none). Includes selected_zoom, first 70 zooms, look, audio, export settings, region_effects with stable IDs and visible output ranges (null if trimmed), chapters and sampled input. Counts are totals. Coordinates 0–1 from top-left, times in seconds.",
             scope: .projectReadOnly, annotations: .reads
         ),
         MCPToolSpec(
@@ -410,12 +410,12 @@ public struct MCPToolCatalog: Sendable {
         ),
         MCPToolSpec(
             tool: UpdateZoomTool(), title: "Adjust one zoom",
-            description: "Edit one zoom by stable zoom_id from get_project: change timing, target, scale, motion_preset, easing or enabled state. Presets: classic, tiltReveal (diagonal), slideFocus (side glide), softDrift (gentle drift). Keeps its ID and other zooms; marks this one manual. Preview the moving shot.",
+            description: "Edit one zoom by stable zoom_id from get_project. Speed-only edits preserve automatic cues. Other edits mark the cue manual. Preview motion after editing.",
             scope: .project, annotations: MCPToolAnnotations(readOnly: false, idempotent: true)
         ),
         MCPToolSpec(
             tool: AddZoomTool(), title: "Add zoom",
-            description: "Add a manual zoom from start to end seconds, targeting x/y 0–1 from the top-left with optional scale. motion_preset: classic (default), tiltReveal (diagonal), slideFocus (side glide), softDrift (gentle drift). Existing zooms stay; returns its ID and opens the editor.",
+            description: "Add a manual zoom between start and end seconds, targeting x/y 0–1 from top-left. Returns its ID and opens the editor.",
             scope: .project, annotations: MCPToolAnnotations(readOnly: false)
         ),
         MCPToolSpec(
@@ -424,24 +424,39 @@ public struct MCPToolCatalog: Sendable {
             scope: .project, annotations: MCPToolAnnotations(readOnly: false, destructive: true)
         ),
         MCPToolSpec(
+            tool: AddRegionEffectTool(), title: "Add local highlight",
+            description: "Add a fixed rectangular highlight to one clip. Inspect capture_frame with source_frame:true first. Supply clip_id, start/end in output seconds, and x/y/width/height normalized to the uncropped source image from top-left. Presets spotlight/lift/tilt; backgrounds dim/blur/none. One enabled highlight at a time; no object tracking or privacy redaction. Returns a stable effect_id and opens the editor.",
+            scope: .project, annotations: MCPToolAnnotations(readOnly: false)
+        ),
+        MCPToolSpec(
+            tool: UpdateRegionEffectTool(), title: "Adjust local highlight",
+            description: "Update one local highlight by effect_id from get_project.region_effects. Changes timing, source-normalized rectangle, preset, background, scale, intensity, entrance/exit or enabled state; omitted values and clip binding remain. Times are output seconds within its clip. Fixed selection does not track scrolling. Preview the moving shot afterwards.",
+            scope: .project, annotations: MCPToolAnnotations(readOnly: false, idempotent: true)
+        ),
+        MCPToolSpec(
+            tool: DeleteRegionEffectTool(), title: "Delete local highlight",
+            description: "Remove one local highlight by stable effect_id from get_project.region_effects, including a trimmed-away highlight. Source media and video clips stay intact. Use undo_clip_edit to undo a recent removal while editor history is available.",
+            scope: .project, annotations: MCPToolAnnotations(readOnly: false, destructive: true)
+        ),
+        MCPToolSpec(
             tool: SetZoomStyleTool(), title: "Set zoom style",
-            description: "Tune how a project's zooms move: screen animation, zoom scale, how long an automatic zoom holds on a click, ease-in and ease-out durations in seconds, how close clicks are chained into one zoom, and whether automatic zooms are on. Only the given keys change; a new chain gap or turning automatic zooms back on regenerates the automatic zooms. Focus Studio opens the project in its editor.",
+            description: "Set zoom style, scale, entry/hold/exit seconds and click chaining. Hold means time at full zoom. Timing edits preserve manual cues and unedited phases, bounded by footage and later focus. A changed chain gap or re-enabling auto zoom regenerates automatic cues. Only supplied keys change. Opens the project in the editor.",
             scope: .project, annotations: MCPToolAnnotations(readOnly: false, destructive: true, idempotent: true)
         ),
         MCPToolSpec(
             tool: UpdateSettingsTool(), title: "Update settings",
-            description: "Change how a project looks and exports: background (style, preset, colours, image, blur, brightness), padding, corner radius, shadow, screen animation, zoom scale and cursor following, aspect ratio, motion blur, caption style, the product description, and export width/frame rate. zoomFollowsCursor 0 holds authored camera targets for reading; 1 fully follows the cursor. Only supplied keys change; numbers out of range are clamped and reported. Focus Studio opens the project in its editor.",
+            description: "Edit the project's appearance, camera and export settings. Opens the editor. Only supplied keys change. Reports any clamped values.",
             scope: .project, annotations: MCPToolAnnotations(readOnly: false, destructive: true, idempotent: true),
             propertyDescriptions: ["backgroundImagePath": "An image file: an absolute path, or relative to your working directory."]
         ),
         MCPToolSpec(
             tool: SetChaptersTool(), title: "Set chapters",
-            description: "Replace a project's chapters, or add to them with append: true. Each chapter is a time range in seconds with a short title and a one-line caption drawn on the video; it needs at least 0.5 s and a title or caption, and invalid ones are dropped and counted. Focus Studio opens the project in its editor.",
+            description: "Replace a project's chapters, or add to them with append: true. Each chapter is a time range in seconds with a short title on the editing timeline; it needs at least 0.5 s and a title, and invalid ones are dropped and counted. Focus Studio opens the project in its editor.",
             scope: .project, annotations: MCPToolAnnotations(readOnly: false, destructive: true)
         ),
         MCPToolSpec(
             tool: SetBackgroundImageTool(), title: "Set background image",
-            description: "Use an image file as a project's background behind the recording. Focus Studio opens the project in its editor.",
+            description: "Set a project's background using a bundled_id from get_status.background_images or a local image path. Supply exactly one. Focus Studio opens the project in its editor.",
             scope: .project, annotations: MCPToolAnnotations(readOnly: false, idempotent: true),
             propertyDescriptions: ["path": "The image file: an absolute path, or relative to your working directory."]
         ),
@@ -452,6 +467,23 @@ public struct MCPToolCatalog: Sendable {
             propertyDescriptions: ["track": "A bundled track id or title (listed by get_status), an audio file (an absolute path, or relative to your working directory), or \"none\"."]
         ),
         MCPToolSpec(
+            tool: EditVoiceoverTool(), title: "Edit voiceover", description: EditVoiceoverTool().summary,
+            scope: .project, annotations: MCPToolAnnotations(readOnly: false, destructive: true),
+            propertyDescriptions: ["path": "Local audio file, absolute or relative to your working directory. Copied into the project."]
+        ),
+        MCPToolSpec(
+            tool: SetAudioMixTool(), title: "Set audio mix", description: SetAudioMixTool().summary,
+            scope: .project, annotations: MCPToolAnnotations(readOnly: false, idempotent: true)
+        ),
+        MCPToolSpec(
+            tool: ListSpeechModelsTool(), title: "Speech configuration", description: ListSpeechModelsTool().summary,
+            scope: .global, annotations: .reads
+        ),
+        MCPToolSpec(
+            tool: GenerateVoiceoverTool(), title: "Generate narration", description: GenerateVoiceoverTool().summary,
+            scope: .project, annotations: MCPToolAnnotations(readOnly: false, openWorld: true)
+        ),
+        MCPToolSpec(
             tool: SetSoundEffectsTool(), title: "Set sound effects",
             description: "Turn a project's click sound and zoom whoosh on or off, optionally with volumes from 0 to 1. Focus Studio opens the project in its editor.",
             scope: .project, annotations: MCPToolAnnotations(readOnly: false, idempotent: true)
@@ -459,18 +491,18 @@ public struct MCPToolCatalog: Sendable {
         // Output.
         MCPToolSpec(
             tool: CaptureFrameTool(), title: "Capture frame",
-            description: "Render one frame of a project as it will export (background, padding, zoom, captions) at a time in seconds. With exact_frame: true, snap the requested time to the project's output frame grid and use zero image-generator time tolerance; this can take longer. The result reports frame_index, actual_time_seconds and frame_matches_request so you can verify the requested frame was shown. Returns an image and saves a PNG in the project's assets folder. Focus Studio opens the project in its editor.",
+            description: "Capture one frame at output time in seconds. By default renders the styled export. source_frame:true returns the uncropped source before zoom, framing and effects, with clip_id, source_time_seconds and coordinate_space for region selection. With exact_frame:true, snap to the output frame grid and use zero time tolerance (slower). Reports frame_index and frame_matches_request; source capture reports actual_source_time_seconds, styled capture actual_time_seconds. Returns an image, saves a PNG and opens the editor.",
             scope: .project, annotations: MCPToolAnnotations(readOnly: false), returnsImage: true
         ),
         MCPToolSpec(
             tool: ExportProjectTool(), title: "Export project",
-            description: "Render a project with its look, zooms, captions and audio to an MP4 and return its absolute path. An existing file is replaced only with overwrite: true, and the project's own recording and media are never written. Optional width (1280, 1920, 2560 or 3840) and frame_rate (24, 30 or 60) apply to this export only. Reports progress; an export still running after about 200 seconds returns a job_id for wait_for_job. Focus Studio opens the project in its editor.",
+            description: "Render a project with its look, zooms and audio to an MP4 and return its absolute path. Rendering and export are free and local; no Focus Studio login, subscription or network authorization is required. Third-party AI generation is separate and may incur provider charges. An existing file is replaced only with overwrite: true, and the project's own recording and media are never written. Optional width (1280, 1920, 2560 or 3840) and frame_rate (24, 30 or 60) apply to this export only. Reports progress; an export still running after about 200 seconds returns a job_id for wait_for_job. Focus Studio opens the project in its editor.",
             scope: .project, annotations: MCPToolAnnotations(readOnly: false, destructive: true),
             propertyDescriptions: ["path": "The .mp4 file or a folder for it: an absolute path, or relative to your working directory. Default: export-<timestamp>.mp4 in the project's assets folder. Not inside the Focus Studio library except the project's ai folder."]
         ),
         MCPToolSpec(
             tool: AssembleVideoTool(), title: "Assemble video",
-            description: "Join video clips in order (for example intro + exported demo + outro) into one 1080p or 720p MP4, with a cut or a 0.5 s crossfade; each clip is scaled and letterboxed to fit and its audio kept. An existing file is replaced only with overwrite: true, and a clip is never overwritten. With project_id the default location is that project's assets folder (the project is not opened). A run still going after about 200 seconds returns a job_id for wait_for_job.",
+            description: "Join video clips in order (for example intro + exported demo + outro) into one 1080p or 720p MP4, with a cut or a 0.5 s crossfade. Composition and export are free and local, without a Focus Studio account or network authorization; each clip is scaled and letterboxed to fit and its audio kept. An existing file is replaced only with overwrite: true, and a clip is never overwritten. With project_id the default location is that project's assets folder (the project is not opened). A run still going after about 200 seconds returns a job_id for wait_for_job.",
             scope: .projectReadOnly, requiresProjectID: false, annotations: MCPToolAnnotations(readOnly: false, destructive: true),
             propertyDescriptions: [
                 "clips": "Video files in playback order: absolute paths, or relative to your working directory.",

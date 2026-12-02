@@ -2,6 +2,7 @@ import AppKit
 @preconcurrency import AVFoundation
 import FocusStudioCore
 import Foundation
+import ImageIO
 import UniformTypeIdentifiers
 
 /// The tools the assistant may call, in the order they are described to the model.
@@ -42,11 +43,18 @@ public enum AIAssistantToolCatalog {
             UpdateZoomTool(),
             AddZoomTool(),
             RemoveZoomTool(),
+            AddRegionEffectTool(),
+            UpdateRegionEffectTool(),
+            DeleteRegionEffectTool(),
             SetZoomStyleTool(),
             UpdateSettingsTool(),
             SetChaptersTool(),
             SetBackgroundImageTool(),
             SetBackgroundMusicTool(),
+            EditVoiceoverTool(),
+            ListSpeechModelsTool(),
+            GenerateVoiceoverTool(),
+            SetAudioMixTool(),
             SetSoundEffectsTool(),
             ListMediaAssetsTool(),
             ImportMediaAssetTool(),
@@ -931,7 +939,7 @@ struct GenerateVideoTool: AIAssistantTool {
 
 struct CaptureFrameTool: AIAssistantTool {
     let name = "capture_frame"
-    let summary = "Render one styled frame as a PNG. For frame-accurate cut inspection, pass a time from resolve_timeline_frame with exact_frame=true; exact rendering may take longer."
+    let summary = "Render one frame as a PNG. Use source_frame=true for the uncropped source image and source-normalized region selection; otherwise returns styled output. For frame-accurate cuts, use resolve_timeline_frame and exact_frame=true."
 
     var parametersSchema: [String: Any] {
         [
@@ -942,6 +950,8 @@ struct CaptureFrameTool: AIAssistantTool {
                 "width": ["type": "integer", "minimum": 640, "maximum": 3840, "default": 1920, "description": "Width of the frame in pixels, from 640 to 3840 (default 1920)."],
                 "exact_frame": ["type": "boolean", "default": false,
                                 "description": "Snap time to the project's output frame grid and request that precise frame with zero AVFoundation time tolerance. Slower than the default fast preview; use with resolve_timeline_frame.time_seconds for a cut."],
+                "source_frame": ["type": "boolean", "default": false,
+                                 "description": "Return the uncropped source image at this output time, before zoom, framing and effects. Use it to choose x/y/width/height for a region effect. Includes clip_id and source_time_seconds; width limits the image size without changing normalized coordinates."],
             ],
         ]
     }
@@ -955,6 +965,9 @@ struct CaptureFrameTool: AIAssistantTool {
         guard let time = arguments.double("time") else { throw AIToolError.invalidArgument("Missing required argument \"time\" (seconds).") }
         if arguments.has("exact_frame"), arguments.bool("exact_frame") == nil {
             throw AIToolError.invalidArgument("exact_frame must be true or false.")
+        }
+        if arguments.has("source_frame"), arguments.bool("source_frame") == nil {
+            throw AIToolError.invalidArgument("source_frame must be true or false.")
         }
         var project = try await AIToolSupport.requireProject(context)
         guard project.duration.isFinite, project.duration > 0 else { throw AIToolError.failed("The recording has no duration.") }
@@ -973,6 +986,11 @@ struct CaptureFrameTool: AIAssistantTool {
             clampedTime = time.clamped(to: 0...max(0, project.duration - 0.05))
         }
         project.settings.exportWidth = (arguments.int("width") ?? 1_920).clamped(to: 640...3_840)
+
+        if arguments.bool("source_frame") == true {
+            return try await captureSourceFrame(project: project, time: clampedTime, exact: exact,
+                                                frameIndex: exactIndex, context: context, progress: progress)
+        }
 
         progress(context.tr("Rendering frame…"))
         let prepared = try await ProjectVideoRenderer.prepare(project: project)
@@ -1004,20 +1022,89 @@ struct CaptureFrameTool: AIAssistantTool {
         }
         return AIToolResult(text: text + "\n" + output.path, attachments: [output], data: .object(fields))
     }
+
+    private func captureSourceFrame(project: RecordingProject, time: Double, exact: Bool,
+                                    frameIndex: Int?, context: AIAssistantContext,
+                                    progress: @escaping @Sendable (String) -> Void) async throws -> AIToolResult {
+        let timeline = try DemoVideoTimeline(project: project)
+        guard let placement = timeline.placements.first(where: { time >= $0.start && time < $0.end }) else {
+            throw AIToolError.invalidArgument("No video clip contains this output time. Read get_timeline again.")
+        }
+        let media = placement.clip.mediaAssetID.flatMap { id in project.mediaAssets?.first { $0.id == id } }
+        let path: String
+        if let media { path = media.filePath }
+        else { path = project.sourceVideoPath }
+        let sourceURL = URL(fileURLWithPath: path)
+        let sourceTime = placement.clip.sourceStart + time - placement.start
+        progress(context.isChinese ? "正在读取源画面…" : "Reading source frame…")
+        let image: CGImage
+        let actualTime: Double
+        let originalWidth: Int
+        let originalHeight: Int
+        if media?.kind == .image {
+            guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil),
+                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let rawWidth = properties[kCGImagePropertyPixelWidth] as? Int,
+                  let rawHeight = properties[kCGImagePropertyPixelHeight] as? Int,
+                  let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: project.settings.exportWidth,
+                  ] as CFDictionary) else { throw AIToolError.failed("The source image could not be decoded.") }
+            let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
+            originalWidth = (5...8).contains(orientation) ? rawHeight : rawWidth
+            originalHeight = (5...8).contains(orientation) ? rawWidth : rawHeight
+            image = decoded; actualTime = sourceTime
+        } else {
+            let asset = AVURLAsset(url: sourceURL)
+            guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+                throw AIToolError.failed("The source media has no video track.")
+            }
+            let size = try await track.load(.naturalSize)
+            let transform = try await track.load(.preferredTransform)
+            let transformed = CGRect(origin: .zero, size: size).applying(transform)
+            originalWidth = Int(abs(transformed.width).rounded()); originalHeight = Int(abs(transformed.height).rounded())
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: project.settings.exportWidth, height: project.settings.exportWidth)
+            let tolerance = exact ? CMTime.zero : CMTime(seconds: 0.05, preferredTimescale: 600)
+            generator.requestedTimeToleranceBefore = tolerance; generator.requestedTimeToleranceAfter = tolerance
+            let result = try await generator.image(at: CMTime(seconds: sourceTime, preferredTimescale: 600))
+            image = result.image; actualTime = result.actualTime.seconds
+        }
+        let output = try context.newAssetURL(prefix: "source-frame", fileExtension: "png")
+        try AIToolSupport.writePNG(image, to: output)
+        var fields: [String: AIJSONValue] = [
+            "project_id": AIJSONValue(project.id.uuidString), "clip_id": AIJSONValue(placement.clip.id.uuidString),
+            "path": AIJSONValue(output), "time": AIJSONValue(time), "source_time_seconds": AIJSONValue(sourceTime),
+            "source_frame": true, "coordinate_space": AIJSONValue(RegionEffectToolSupport.coordinateSpace),
+            "width": AIJSONValue(image.width), "height": AIJSONValue(image.height),
+            "source_width": AIJSONValue(originalWidth), "source_height": AIJSONValue(originalHeight),
+            "actual_source_time_seconds": AIJSONValue(actualTime),
+            "size_bytes": AIJSONValue(Int(clamping: AIToolSupport.fileSize(output))),
+        ]
+        if let frameIndex {
+            fields["exact_frame_requested"] = true; fields["frame_index"] = AIJSONValue(frameIndex)
+            fields["frame_rate"] = AIJSONValue(project.settings.frameRate)
+            fields["frame_matches_request"] = AIJSONValue(actualTime.isFinite && abs(actualTime - sourceTime) < 0.5 / Double(project.settings.frameRate.clamped(to: 1...120)))
+        }
+        let message = context.isChinese ? "已读取无裁剪源画面；局部强调坐标以这张图片为准。" : "Captured the uncropped source frame. Use this image for region-effect normalized coordinates."
+        return AIToolResult(text: message + "\n" + output.path, attachments: [output], data: .object(fields))
+    }
 }
 
 // MARK: - set_background_image
 
 struct SetBackgroundImageTool: AIAssistantTool {
     let name = "set_background_image"
-    let summary = "Use an image file (generated or imported) as the recording's background."
+    let summary = "Set the recording background using a bundled_id from get_status, or the path of a generated or imported image."
 
     var parametersSchema: [String: Any] {
         [
             "type": "object",
-            "required": ["path"],
             "properties": [
-                "path": ["type": "string", "description": "Local image path or a file name from the assets folder."],
+                "bundled_id": ["type": "string", "description": "An ID from get_status.background_images. Supply exactly one of bundled_id and path."],
+                "path": ["type": "string", "description": "Local image path or a file name from the assets folder. Supply exactly one of path and bundled_id."],
             ],
         ]
     }
@@ -1028,7 +1115,19 @@ struct SetBackgroundImageTool: AIAssistantTool {
         progress: @escaping @Sendable (String) -> Void
     ) async throws -> AIToolResult {
         let arguments = AIToolArguments(raw)
-        let url = try AIToolPaths.existingLocalFile(try arguments.requiredString("path"), context: context)
+        guard arguments.has("path") != arguments.has("bundled_id") else {
+            throw AIToolError.invalidArgument("Supply exactly one of path and bundled_id.")
+        }
+        let url: URL
+        if arguments.has("bundled_id") {
+            let id = try arguments.requiredString("bundled_id")
+            guard let catalog = BackgroundCatalog.bundled, let asset = catalog.assets.first(where: { $0.id == id }) else {
+                throw AIToolError.invalidArgument("Unknown bundled background. See background_images in get_status.")
+            }
+            url = catalog.fileURL(for: asset)
+        } else {
+            url = try AIToolPaths.existingLocalFile(try arguments.requiredString("path"), context: context)
+        }
         guard let size = ArkMediaClient.imagePixelSize(at: url) else { throw AIToolError.invalidArgument("\(url.lastPathComponent) is not a readable image.") }
         let project = try await AIToolSupport.requireProject(context)
         let path = url.path
@@ -1050,7 +1149,7 @@ struct SetBackgroundImageTool: AIAssistantTool {
 
 struct UpdateSettingsTool: AIAssistantTool {
     let name = "update_settings"
-    let summary = "Change how the recording looks and exports: background (style, preset, colours, image, blur, brightness), padding, corner radius, shadow, screen animation, zoom scale and cursor following, aspect ratio, motion blur, caption style, the product description, and the export width and frame rate. Only the given keys change."
+    let summary = "Change how the recording looks and exports: background (style, preset, colours, image, blur, brightness), padding, corner radius, shadow, screen animation, zoom scale, cursor size, camera follow strength and speed, aspect ratio, motion blur, the product description, and the export width and frame rate. Only the given keys change."
 
     static let backgroundPresetNames = BackgroundPreset.allCases.map(\.rawValue)
     static let aspectRatioNames = CanvasAspectRatio.allCases.map(\.rawValue) + ["auto", "16:9", "9:16", "1:1", "4:3", "3:4"]
@@ -1063,17 +1162,18 @@ struct UpdateSettingsTool: AIAssistantTool {
         "cornerRadius": 0...52,
         "shadow": 0...0.8,
         "zoomScale": 1.1...3,
+        "cursorScale": ProjectSettings.cursorScaleRange,
         "zoomFollowsCursor": 0...1,
+        "zoomFollowSpeed": ProjectSettings.zoomFollowSpeedRange,
         "motionBlur": 0...0.3,
         "backgroundBlur": 0...60,
         "backgroundBrightness": -0.5...0.35,
-        "captionScale": CaptionStyle.scaleRange,
     ]
 
     static let allowedKeys = [
         "backgroundStyle", "backgroundPreset", "backgroundColor", "secondaryBackgroundColor", "backgroundImagePath",
         "backgroundBlur", "backgroundBrightness", "padding", "cornerRadius", "shadow", "screenAnimation", "zoomScale", "zoomFollowsCursor",
-        "aspectRatio", "motionBlur", "captionPosition", "captionScale", "showsChapterNumber", "productDescription",
+        "zoomFollowSpeed", "aspectRatio", "cursorScale", "motionBlur", "productDescription",
         "exportWidth", "frameRate",
     ]
 
@@ -1081,7 +1181,7 @@ struct UpdateSettingsTool: AIAssistantTool {
         [
             "type": "object",
             "properties": [
-                "backgroundStyle": ["type": "string", "enum": BackgroundStyle.allCases.map(\.rawValue)],
+                "backgroundStyle": ["type": "string", "enum": BackgroundStyle.allCases.map(\.rawValue), "description": "none: cropped source aspect, no frame decoration. Keeps stored settings for restoring a background."],
                 "backgroundPreset": ["type": "string", "enum": Self.backgroundPresetNames, "description": "Curated gradient; sets both colours."],
                 "backgroundColor": ["type": "string", "description": "Hex like #6D5DFB"],
                 "secondaryBackgroundColor": ["type": "string", "description": "Hex; second gradient stop"],
@@ -1093,12 +1193,13 @@ struct UpdateSettingsTool: AIAssistantTool {
                 "shadow": ["type": "number", "minimum": 0, "maximum": 0.8, "description": "Shadow strength behind the screen, from 0 (none) to 0.8 (strongest)."],
                 "screenAnimation": ["type": "string", "enum": ScreenAnimationStyle.allCases.map(\.rawValue)],
                 "zoomScale": ["type": "number", "minimum": 1.1, "maximum": 3, "description": "Default magnification for automatic zooms and new manual zooms, from 1.1 to 3."],
-                "zoomFollowsCursor": ["type": "number", "minimum": 0, "maximum": 1, "description": "Camera following for the whole project: 0 holds each zoom's authored target; 1 fully follows the cursor. Leave omitted to preserve the current setting."],
+                "cursorScale": ["type": "number", "minimum": ProjectSettings.cursorScaleRange.lowerBound, "maximum": ProjectSettings.cursorScaleRange.upperBound,
+                                "description": "Size of the recorded pointer overlay, from 0.5 to 8 times its reference size. The click hotspot stays fixed. Applies to recordings with a separate pointer layer."],
+                "zoomFollowsCursor": ["type": "number", "minimum": 0, "maximum": 1, "description": "Follow strength. 0 holds the authored zoom target. 1 fully follows the pointer."],
+                "zoomFollowSpeed": ["type": "number", "minimum": ProjectSettings.zoomFollowSpeedRange.lowerBound, "maximum": ProjectSettings.zoomFollowSpeedRange.upperBound,
+                                    "description": "Camera follow speed, 0.25× to 2×. Lower is slower. New projects use 0.75×, older projects 1×."],
                 "aspectRatio": ["type": "string", "enum": CanvasAspectRatio.allCases.map(\.rawValue), "description": "wide = 16:9, vertical = 9:16, square, classic = 4:3, tall = 3:4"],
                 "motionBlur": ["type": "number", "minimum": 0, "maximum": 0.3, "description": "Motion blur while the camera moves, from 0 (off) to 0.3."],
-                "captionPosition": ["type": "string", "enum": CaptionPosition.allCases.map(\.rawValue)],
-                "captionScale": ["type": "number", "minimum": 0.7, "maximum": 1.6, "description": "Caption size, from 0.7 to 1.6 times the normal size (1)."],
-                "showsChapterNumber": ["type": "boolean"],
                 "productDescription": ["type": "string", "description": "What the demo shows, in the user's words."],
                 "exportWidth": ["type": "integer", "enum": Self.exportWidths, "description": "Width of the exported video in pixels; the height follows the aspect ratio."],
                 "frameRate": ["type": "integer", "enum": Self.exportFrameRates, "description": "Frames per second of the exported video."],
@@ -1227,9 +1328,17 @@ struct UpdateSettingsTool: AIAssistantTool {
             let scale = clamp("zoomScale", value)
             steps.append { $0.zoomScale = scale }
         }
+        if let value = try number("cursorScale") {
+            let scale = clamp("cursorScale", value)
+            steps.append { $0.cursorScale = scale }
+        }
         if let value = try number("zoomFollowsCursor") {
             let follow = clamp("zoomFollowsCursor", value)
             steps.append { $0.zoomFollowsCursor = follow }
+        }
+        if let value = try number("zoomFollowSpeed") {
+            let speed = clamp("zoomFollowSpeed", value)
+            steps.append { $0.zoomFollowSpeed = speed }
         }
         if let value = try number("motionBlur") {
             let blur = clamp("motionBlur", value)
@@ -1253,32 +1362,6 @@ struct UpdateSettingsTool: AIAssistantTool {
             }
             steps.append { $0.aspectRatio = value }
             changes.append("aspectRatio = \(value.rawValue) (\(value.title))")
-        }
-        var captionPosition: CaptionPosition?
-        var captionScale: Double?
-        var showsChapterNumber: Bool?
-        if let position = try arguments.choice("captionPosition", in: CaptionPosition.allCases.map(\.rawValue), default: nil),
-           let value = CaptionPosition(rawValue: position) {
-            captionPosition = value
-            changes.append("captionPosition = \(value.rawValue)")
-        }
-        if let value = try number("captionScale") {
-            captionScale = clamp("captionScale", value)
-        }
-        if arguments.has("showsChapterNumber") {
-            guard let value = arguments.bool("showsChapterNumber") else { throw AIToolError.invalidArgument("\"showsChapterNumber\" must be true or false.") }
-            showsChapterNumber = value
-            changes.append("showsChapterNumber = \(value)")
-        }
-        if captionPosition != nil || captionScale != nil || showsChapterNumber != nil {
-            let (position, scale, showsNumber) = (captionPosition, captionScale, showsChapterNumber)
-            steps.append { settings in
-                var caption = settings.resolvedCaptionStyle
-                if let position { caption.position = position }
-                if let scale { caption.scale = scale }
-                if let showsNumber { caption.showsChapterNumber = showsNumber }
-                settings.captionStyle = caption.sanitized
-            }
         }
         if arguments.has("productDescription") {
             let description = (arguments.string("productDescription") ?? "").prefix(600)
@@ -1311,7 +1394,7 @@ struct UpdateSettingsTool: AIAssistantTool {
 
 struct SetChaptersTool: AIAssistantTool {
     let name = "set_chapters"
-    let summary = "Replace (or append to) the demo's chapters: time ranges with a short title and an on-video caption. Times are seconds within the recording; each chapter needs at least 0.5 s and a title or caption."
+    let summary = "Replace (or append to) the demo's chapters: named time ranges on the editing timeline. Times are seconds within the recording; each chapter needs at least 0.5 s and a title."
 
     var parametersSchema: [String: Any] {
         [
@@ -1322,12 +1405,11 @@ struct SetChaptersTool: AIAssistantTool {
                     "type": "array",
                     "items": [
                         "type": "object",
-                        "required": ["start", "end"],
+                        "required": ["start", "end", "title"],
                         "properties": [
                             "start": ["type": "number"],
                             "end": ["type": "number"],
                             "title": ["type": "string", "description": "At most 4 words"],
-                            "caption": ["type": "string", "description": "One line, at most 60 characters, benefit-oriented"],
                         ],
                     ],
                 ],
@@ -1343,15 +1425,14 @@ struct SetChaptersTool: AIAssistantTool {
     ) async throws -> AIToolResult {
         let arguments = AIToolArguments(raw)
         let entries = arguments.dictionaryList("chapters")
-        guard !entries.isEmpty else { throw AIToolError.invalidArgument("\"chapters\" must be a non-empty array of {start, end, title, caption}.") }
+        guard !entries.isEmpty else { throw AIToolError.invalidArgument("\"chapters\" must be a non-empty array of {start, end, title}.") }
         let project = try await AIToolSupport.requireProject(context)
         let candidates = entries.compactMap { entry -> DemoChapter? in
             let fields = AIToolArguments(entry)
             guard let start = fields.double("start"), let end = fields.double("end") else { return nil }
             return DemoChapter(
                 start: start, end: end,
-                title: fields.string("title") ?? fields.string("name") ?? "",
-                caption: fields.string("caption") ?? fields.string("text") ?? ""
+                title: fields.string("title") ?? fields.string("name") ?? ""
             )
         }
         let append = arguments.bool("append") ?? false
@@ -1361,15 +1442,14 @@ struct SetChaptersTool: AIAssistantTool {
             let existing = append ? (current.chapters ?? []) : []
             let chapters = ChapterMath.sanitized(existing + candidates, duration: current.duration)
             guard !chapters.isEmpty else {
-                throw AIToolError.invalidArgument("No valid chapters: each needs start < end inside 0–\(AIToolSupport.seconds(current.duration)) s, at least \(ChapterMath.minimumDuration) s long, with a title or caption.")
+                throw AIToolError.invalidArgument("No valid chapters: each needs start < end inside 0–\(AIToolSupport.seconds(current.duration)) s, at least \(ChapterMath.minimumDuration) s long, with a title.")
             }
             current.chapters = chapters
             return (chapters, existing.count)
         }
         var lines = [context.format("Set %lld chapters", chapters.count)]
         for (index, chapter) in chapters.enumerated() {
-            let text = chapter.caption.isEmpty ? chapter.title : "\(chapter.title) — \(chapter.caption)"
-            lines.append("\(index + 1). \(AIToolSupport.seconds(chapter.start))–\(AIToolSupport.seconds(chapter.end)) s  \(text)")
+            lines.append("\(index + 1). \(AIToolSupport.seconds(chapter.start))–\(AIToolSupport.seconds(chapter.end)) s  \(chapter.title)")
         }
         let dropped = candidates.count - (chapters.count - kept)
         if dropped != 0 {
@@ -1515,7 +1595,9 @@ struct AssembleVideoTool: AIAssistantTool {
         let destination = try AIToolPaths.outputFile(path: arguments.string("path"), context: context, prefix: "assembled", fileExtension: "mp4",
                                                      outputGuard: outputGuard, overwrite: overwrite)
         let rendering = AIToolSupport.renderProgress(context.format("Assembling %lld clips…", clips.count), context: context, progress: progress)
-        let result = try await VideoAssembler.assemble(clips: clips, transition: transition, renderSize: renderSize, to: destination, progress: rendering)
+        let result = try await EntitledExport.run(authorizer: context.exportAuthorization, projectID: project?.id.uuidString ?? "assembly", outputURL: destination) { commit in
+            try await VideoAssembler.assemble(clips: clips, transition: transition, renderSize: renderSize, to: destination, progress: rendering, beforePublish: commit)
+        }
         let text = context.format("Assembled %@ from %lld clips (%@ s, %lld × %lld)", destination.lastPathComponent, clips.count,
                                   AIToolSupport.seconds(result.duration), Int(result.renderSize.width), Int(result.renderSize.height))
         let data = AIToolSupport.merged(
@@ -1571,7 +1653,8 @@ enum VideoAssembler {
         renderSize: CGSize,
         frameRate: Int = 30,
         to outputURL: URL,
-        progress: (@Sendable (Double) -> Void)? = nil
+        progress: (@Sendable (Double) -> Void)? = nil,
+        beforePublish: (@Sendable (URL) async throws -> Void)? = nil
     ) async throws -> Result {
         guard !clips.isEmpty else { throw AIToolError.invalidArgument("clips must contain at least one file.") }
         guard outputURL.pathExtension.lowercased() == "mp4" else { throw AIToolError.invalidArgument("The output must be an .mp4 file.") }
@@ -1689,14 +1772,22 @@ enum VideoAssembler {
         let parent = outputURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         let temporaryURL = parent.appendingPathComponent(".\(outputURL.deletingPathExtension().lastPathComponent)-\(UUID().uuidString).partial.mp4")
+        var authorizedCompletedFile = false
         do {
             try await ProjectVideoRenderer.runExportSession(session, to: temporaryURL, as: .mp4, progress: progress)
+            try Task.checkCancellation()
+            try await beforePublish?(temporaryURL)
+            authorizedCompletedFile = beforePublish != nil
             if FileManager.default.fileExists(atPath: outputURL.path) {
                 _ = try FileManager.default.replaceItemAt(outputURL, withItemAt: temporaryURL)
             } else {
                 try FileManager.default.moveItem(at: temporaryURL, to: outputURL)
             }
         } catch {
+            if error is any PreservesCompletedExport { throw error }
+            if authorizedCompletedFile {
+                throw AIToolError.failed("The completed video could not be moved. Recover it at \(temporaryURL.path). \(error.localizedDescription)")
+            }
             try? FileManager.default.removeItem(at: temporaryURL)
             if error is CancellationError || Task.isCancelled { throw CancellationError() }
             throw AIToolError.failed("Video assembly failed: \(error.localizedDescription)")

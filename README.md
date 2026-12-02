@@ -2,9 +2,13 @@
 
 Focus Studio 是一个面向各类产品的原生 macOS Demo 录制与编辑器。它保存原始画面、鼠标轨迹和点击坐标，把点击转成可编辑的缩放区块，再用同一条 Core Image 与 AVFoundation 管线预览、导出。接入 Codex 后，AI 助手可以协助录制、分析节奏、剪辑和准备宣传镜头；产品网址和 Finlyze 示例都不是固定模板。
 
-所有录屏、截图、音频和项目元数据默认只保存在本机。
+局部强调可从录屏、导入视频或图片中框选一个区域，使用聚光、卡片浮起、倾斜揭示、三维透视卡片、圆形放大镜或动态描边，并压暗或模糊背景。效果绑定源片段，在独立效果轨中调整时间，支持撤销；裁剪后拉长可恢复原来的效果区间。Codex 可通过 `capture_frame(source_frame: true)` 查看原素材，再用 `add_region_effect`、`update_region_effect`、`delete_region_effect` 编辑。选区固定，选区内视频继续播放；透视角度、镜片和描边宽度均可调整。暂不包含自动对象跟踪或定格。
+
+录屏、截图、音频和编辑项目保存在本机。账户与导出额度接口使用账户、项目和任务标识，不上传录屏内容。
 
 新用户可按 [Codex 连接指南](docs/CODEX-SETUP.md) 分别配置应用内助手与外部 MCP 控制；生成视频或图片前按 [AI 模型配置](docs/AI-MODEL-SETUP.md) 设置 Ark、Gemini/Veo 等提供商。录制到剪辑的步骤见 [Demo 工作流](docs/AI-DEMO-WORKFLOW.md)，产品宣传镜头的构思见 [AI Promo Skill](skills/focus-ai-promo/SKILL.md)。
+
+产品网站：[Focus Studio](https://focus-studio.stevenchengxy19.chatgpt.site/) · [账户与社区](https://focus-studio.stevenchengxy19.chatgpt.site/account)。目前录制、剪辑与导出免费开放；本地导出无需登录或联网。可通过 ChatGPT 登录[社区](https://focus-studio.stevenchengxy19.chatgpt.site/community)，选择分享产品 Demo 或 AI 素材，本地项目不会自动上传。六种局部特效与编辑功能的使用说明见 [经典特效与账户导出](docs/CLASSIC-EFFECTS-AND-ACCOUNTS.md)。
 
 ## 已实现
 
@@ -27,18 +31,18 @@ Focus Studio 是一个面向各类产品的原生 macOS Demo 录制与编辑器�
 - 相邻点击 pan 链接（1.2）：上一段缩放结束后 1 秒内（可在 Animation 面板调整为 0–2.5 秒）出现的下一次点击，会让镜头保持放大并平滑移动到新目标，而不是先缩回再放大；目标相距过远时仍会先缩回
 - 光标动画（1.5）：渲染的自定义箭头沿 120 Hz 零相位高斯平滑的路径运动（Smooth / Medium / Rapid 对应不同平滑宽度，None 保持原始采样），并在每次点击的时刻精确落在点击位置上；箭头与 I-beam（输入框）之间以 0.14 秒交叉淡入并带轻微缩放，不再一帧切换
 - 小手光标与系统光标同步（1.9）：录制时按 15 Hz 读取系统当前光标并与箭头、I-beam、小手做指纹比对（不需要任何额外权限），网页链接/可点击处显示小手、输入框显示 I-beam；辅助功能语义（`AXLink` / `AXURL`）作为后备。渲染新增小手图形（系统光标或高对比度 SF Symbol 版本）
-- 缩放追踪鼠标（1.9）：放大期间镜头用临界阻尼弹簧追踪光标：视口中央 62% 软区内几乎不动，越远拉力越大，且绝不让光标越出视口外缘 90%；响应约 0.5 秒无过冲，回到全景时随包络归零
+- 在「动画」里可以分别调整镜头的跟随强度和跟随速度。强度默认 60%，设为 0 可锁定构图。速度范围为 0.25×–2×，新项目从 0.75× 开始，旧项目沿用 1×。放大时，光标在中央小幅移动会保持构图，快速靠近边缘时镜头会及时跟上。编辑器预览和导出使用同一条跟随轨迹。
+- 每个缩放片段默认继承项目速度。在时间线上选中缩放块后，可以单独调整该段，也可以告诉 Codex「把这段的跟随速度调到 0.5×」。Codex 从 `get_project` 读取 `selected_zoom_id`，再调用 `update_zoom` 设置 `follow_speed` 或用 `inherit_follow_speed: true` 恢复继承。
 - 时间线缩放操作（1.9）：Zoom 泳道标签旁的 **+** 在播放头处添加缩放；选中缩放块后按 Delete 删除；右键空白处"在播放头处添加缩放"，右键缩放块"复制缩放 / 移除缩放"
 - 手动调节过渡时刻（1.8）：自动匹配的时间可以逐段修改。检查器 Timing 新增 **Zoom in ends / 放大完成于** 与 **Zoom out starts / 缩小开始于** 两个绝对时间字段；时间线上选中的缩放块会显示放大/缩小过渡的阴影区，并提供两个内侧把手直接拖动这两个时刻，块的起止不变，编辑后该段标记为手动，不会被自动规则覆盖
 - 焦点转移（1.5）：两个放大区域之间的交接 pan 按距离延长（最多比 Zoom in 多 0.25 秒，且始终在链接重叠期内落定），远距离转移不再甩镜；缩放本身保持原曲线；打字接管的镜头不延长，保证输入框及时回到画面
-- 镜头跟随（1.5）：放大期间若光标离开视口中央的安全区，镜头会平滑漂移跟随（Animation → Follow cursor，默认 60%，0 关闭），镜头回到全景时漂移随包络归零
 - 重叠缩放的包络以平滑并集合成，焦点从全景中心按同一曲线缓动进入，消除了交接瞬间与画面边缘约束释放时的速度突变；pan 过程叠加方向性运动模糊
 - 新录制持续输入时保持焦点放大，输入结束后按可调等待时间平滑缩回；仅记录活动时间与位置，不保存按键或文字
 - 紫色 Zoom 时间线：新增、选择、移动、拉伸、禁用和删除
 - Auto / Manual Zoom、焦点、倍率、起止时间、Instant 参数
-- 光标大小、平滑档位、闲置隐藏，以及 System / High Contrast / Dot 三种外观；可编辑文本区域自动记录为 I-beam
+- 「鼠标」面板可设置 0.5–8 倍大小、外观、平滑程度和闲置隐藏。可编辑文本区域自动记录为 I-beam。
 - 点击反馈可选择 Ripple / Halo / Pulse，调整颜色、大小、强度、时长与光标按压回弹；连续点击的动画独立淡出，预览和导出一致
-- 画布比例、8 组渐变预设、自定义颜色、macOS 系统壁纸/自定义背景图片、模糊度、亮度、内边距、圆角和阴影
+- 画布比例、8 组渐变预设、自定义颜色、18 张内置背景图片、macOS 系统壁纸及自选图片、模糊度、亮度、内边距、圆角和阴影
 - 24/30/60 fps 与 1280/1920/2560/3840 宽度导出参数
 - 带源音频和产品 Demo 混音的 H.264 MP4 导出
 - 项目自动保存与本地项目库
@@ -61,7 +65,7 @@ Focus Studio 是一个面向各类产品的原生 macOS Demo 录制与编辑器�
 
 ## 让 Claude Code / Codex 直接使用 Focus Studio（MCP，1.12）
 
-应用内附带 MCP server `Focus Studio.app/Contents/MacOS/focus-studio-mcp`（stdio，基于官方 MCP Swift SDK 0.12.1）。接入后，在 Claude Code 或 Codex 里一句话即可完成"列出录制源 → 录制 → 加缩放、字幕、配乐 → 导出到当前目录"，例如：
+应用内附带 MCP server `Focus Studio.app/Contents/MacOS/focus-studio-mcp`（stdio，基于官方 MCP Swift SDK 0.12.1）。接入后，在 Claude Code 或 Codex 里一句话即可完成"列出录制源 → 录制 → 加缩放、旁白、配乐 → 导出到当前目录"，例如：
 
 > 录制 Chrome 里 localhost:3000 的窗口 20 秒（我来操作），配上 Calm Loop，导出 1920 宽 60 fps 的 MP4 到 ./demo.mp4
 
@@ -102,7 +106,7 @@ codex mcp add focus-studio -- "/Applications/Focus Studio.app/Contents/MacOS/foc
 
 ## 可操控应用的 AI 助手、Codex 大脑与语音
 
-- **助手可以操控 Focus Studio**：独立的 AI 助手窗口跨页面存活。对话可完成录制、剪辑、镜头调整、章节字幕、音频与导出；录完也可以分析停顿与节奏，再建议保留或裁掉的部分。编辑器选中单个片段后，可用 **AI 优化此片段** 将准确的片段 ID 送入对话，先准备首末帧及短参考视频，再讨论镜头方案；生成和替换不会因点击该按钮而自动发生。
+- **助手可以操控 Focus Studio**：独立的 AI 助手窗口跨页面存活。对话可完成录制、剪辑、镜头调整、章节标记、音频与导出；录完也可以分析停顿与节奏，再建议保留或裁掉的部分。编辑器选中单个片段后，可用 **AI 优化此片段** 将准确的片段 ID 送入对话，先准备首末帧及短参考视频，再讨论镜头方案；生成和替换不会因点击该按钮而自动发生。
 - **两种大脑**：设置 → AI 模型里选择"默认文本模型"（任意已配置的 API Key 提供商，含 OpenRouter）或 **Codex（ChatGPT 登录）**，后者复用本机 Codex app-server，无需 API Key。工具始终在本地执行，付费生成前必须确认。
 - **开箱即用**：启动时若 `~/.config/focus-studio/ark.env` 里有火山方舟密钥而应用尚未配置，会自动导入、测试并选定默认模型；设置页也有"从 ark.env 导入"。
 - **语音**：麦克风按钮按下即说话（本地语音识别，跟随界面语言，静音自动停止），可选让助手朗读回复。
@@ -112,8 +116,7 @@ codex mcp add focus-studio -- "/Applications/Focus Studio.app/Contents/MacOS/foc
 ## AI 模型网关与 AI 编辑（1.3）
 
 - **设置 → AI 模型**：为 OpenAI、Anthropic、DeepSeek、GLM（智谱）、Kimi（Moonshot）、OpenRouter、火山方舟或任意 OpenAI 兼容端点填入密钥（保存在 `~/Library/Application Support/FocusStudio/secrets.json`，仅本用户可读，不进入项目或安装包），一键测试并拉取模型列表，选择一个"默认文本模型"。OpenRouter 用一把密钥即可访问多家厂商模型。Codex Director 仍走本机 Codex。
-- **章节与字幕**：时间线新增 Chapters 泳道，检查器新增 Captions 工具；字幕条在预览与导出中一致渲染（可选位置、大小、章节编号），支持导出 SRT。
-- **AI 编辑**：填写"这个 demo 展示什么"，AI 依据录制的点击、缩放与输入时间生成章节与字幕，也可一键润色；所有结果都可以手动修改。没有配置 AI 模型时，这些按钮禁用，其余功能不受影响。
+- **章节标记** 可在时间线上添加、移动或命名。AI 助手也可以根据录制的点击、缩放与输入时间为演示划分章节。
 - **AI 助手（对话式）**：编辑器顶栏 **AI** 按钮打开面板。助手可准备真实产品画面的参考帧，写分镜与提示词，再用用户所选且已配置的 Seedance 或 Veo 视频模型生成片头、片尾或空景；付费前会展示模型、参数和预估费用。生成结果可在应用内预览，进入通用素材库后由用户明确加入某个项目，再放上时间线。设置方法见 [AI 模型配置](docs/AI-MODEL-SETUP.md)。
 - **界面**：说明性文字改为工具提示，保留控件与状态，降低信息密度。
 
@@ -172,9 +175,11 @@ Focus Studio 会通过本机 [`codex app-server`](https://developers.openai.com/
 
 ## 安装到其他 Mac
 
-使用 `dist/releases/` 中的 DMG 或 ZIP。DMG 中将 **Focus Studio.app** 拖入 **Applications**，然后从应用程序启动。支持 macOS 15+ 的 Apple 芯片和 Intel Mac；录屏、编辑、导出不要求安装 Swift、Node.js、Homebrew 或 FFmpeg。
+使用官网或 `dist/releases/` 中的 DMG 或 ZIP。打开 DMG（或解压 ZIP）后，双击 **Focus Studio.app**，在首次启动引导中点击 **安装并打开**；检测到旧版时点击 **更新并打开**。应用会检查系统和个人“应用程序”文件夹中的旧安装，完成验证和替换后打开 `/Applications/Focus Studio.app`，并退出本次下载的副本。旧版备份和项目数据会保留；旧版有未完成工作时，先完成工作再重试。支持 macOS 15+ 的 Apple 芯片和 Intel Mac；录屏、编辑、导出不要求安装 Swift、Node.js、Homebrew 或 FFmpeg。
 
-每台机器分别授予录屏权限；需要外部应用点击跟踪时授予输入监控。完整步骤（包括接入 Claude Code / Codex）见 [安装与首次使用](docs/INSTALL.md)。当前没有 Developer ID 证书，生成的是标记为 `local` 的本地签名包，尚未 Apple 公证；正式签名、公证命令见 [发布指南](docs/RELEASE.md)。
+从 macOS 版 1.14.12 起，打开 **设置 → 安装 → 软件更新**，点击 **下载更新**。验证完成后，结束录制、导出或助手任务，返回项目库，点击 **安装并重启**。1.14.11 及更早版本需要先通过安装包升级一次。
+
+每台机器分别授予录屏权限；需要外部应用点击跟踪时授予输入监控。安装包内的 `INSTALL-FIRST.txt` 提供简短指引，完整步骤（包括接入 Claude Code / Codex）见 [安装与首次使用](docs/INSTALL.md)。标记为 `local` 的包采用本地签名，尚未 Apple 公证；安装引导不改变 Gatekeeper 的检查结果。正式签名、公证命令见 [发布指南](docs/RELEASE.md)。
 
 ## 构建与运行
 
@@ -196,7 +201,7 @@ open "dist/Focus Studio.app"
 ./scripts/package-release.sh
 ```
 
-该命令构建通用应用并生成 DMG、ZIP、SHA-256 校验文件。只打包应用及静态素材，不复制个人项目或登录凭据。`verify-release.sh` 同时检查 helper：架构与应用一致、只依赖系统库、签名标识、没有 entitlements，并对每个可运行的架构做一次 stdio 冒烟测试（握手、46 个工具与 `Tests/MCPTests/v1-tools.txt` 一致）。
+该命令构建通用应用并生成 DMG、ZIP、SHA-256 校验文件。只打包应用及静态素材，不复制个人项目或登录凭据。`verify-release.sh` 同时检查 helper：架构与应用一致、只依赖系统库、签名标识、没有 entitlements，并对每个可运行的架构做一次 stdio 冒烟测试（握手、工具目录与 `Tests/MCPTests/v1-tools.txt` 一致）。
 
 ## macOS 权限
 
@@ -230,7 +235,7 @@ open "dist/Focus Studio.app"
 - 检查输出尺寸、时长、缩放帧差异、裁剪区域与音视频可读性。
 - 用隔离的临时项目库反复测试打开、编辑、返回、旧绑定读取与过期回调，验证最新修改落盘。
 - 验证 MCP 控制通道（`FocusStudioAppRegression`）：按 `project_id` 编辑、首次连接批准与撤销、调用时间从到达应用算起（等批准或排队超过这段时间时返回 `waiting_for_approval` / `waiting_for_turn`，helper 报告的已用时间限制在 0–600 秒）、socket 权限、录制会话（倒计时、`duration`、`wait_for_recording`、取消、声音询问），以及一次真实链路的端到端调用（`focus-studio-mcp` → 控制服务 → 应用模型，使用临时项目库）；一键接入只针对假的 `claude` / `codex`，不会改动本机配置。
-- 运行 `scripts/test-mcp.sh`：工具目录（46 个工具，与 `Tests/MCPTests/v1-tools.txt` 一致）、SDK 适配层、协议版本协商、进度、取消、断线重连；用只依赖标准库的 Python MCP 客户端通过真实 stdio 驱动构建出的 helper，并连接一个假的应用。所有 helper 都设置 `FOCUS_STUDIO_MCP_NO_LAUNCH=1` 和临时 socket，不会打开或连接真实的 Focus Studio。
+- 运行 `scripts/test-mcp.sh`：工具目录（与 `Tests/MCPTests/v1-tools.txt` 一致）、SDK 适配层、协议版本协商、进度、取消、断线重连；用只依赖标准库的 Python MCP 客户端通过真实 stdio 驱动构建出的 helper，并连接一个假的应用。所有 helper 都设置 `FOCUS_STUDIO_MCP_NO_LAUNCH=1` 和临时 socket，不会打开或连接真实的 Focus Studio。
 
 端到端产物位于 `.artifacts/e2e/`。
 
