@@ -2,6 +2,23 @@
   {
     "assets": [
       {
+        "browser_download_url": "https://github.com/stevenchengxy/focus-studio/releases/download/v1.14.18-preview.1/Focus-Studio-1.14.18-universal-local.dmg",
+        "digest": "sha256:c4fad9abff09a1987a7d3ed96ea3497ea7d501cc41978fa56a24e32e72b4ace9",
+        "name": "Focus-Studio-1.14.18-universal-local.dmg",
+        "size": 74526827,
+        "state": "uploaded"
+      }
+    ],
+    "draft": false,
+    "html_url": "https://github.com/stevenchengxy/focus-studio/releases/tag/v1.14.18-preview.1",
+    "name": "Focus Studio 1.14.18-preview.1",
+    "prerelease": true,
+    "published_at": "2026-12-02T09:39:02Z",
+    "tag_name": "v1.14.18-preview.1"
+  },
+  {
+    "assets": [
+      {
         "browser_download_url": "https://github.com/stevenchengxy/focus-studio/releases/download/v1.14.17-preview.1/Focus-Studio-1.14.17-universal-local.dmg",
         "digest": "sha256:ee0082d4b40788593fcc563cf26d27846765a2fec5bd30f6e3d3087fe77b9404",
         "name": "Focus-Studio-1.14.17-universal-local.dmg",
