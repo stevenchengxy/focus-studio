@@ -79,6 +79,10 @@ enum FocusStudioE2E {
                     frameRate: spec.frameRate, outputDirectory: outputDirectory)
                 return
             }
+            if CommandLine.arguments.contains("--zoom-handoff-only") {
+                try await validateZoomHandoff(outputDirectory: outputDirectory)
+                return
+            }
             try runCoreSelfChecks()
             #if DEBUG
             try await runEventMonitorSelfCheck()
@@ -148,6 +152,7 @@ enum FocusStudioE2E {
             try await validateZoomTimingRendering(project: project, outputDirectory: outputDirectory)
             try await validateSegmentFollowSpeed(project: project, outputDirectory: outputDirectory)
             try await validateCameraFraming(outputDirectory: outputDirectory)
+            try await validateZoomHandoff(outputDirectory: outputDirectory)
             try await validateZoomMotionPresetRendering(project: project, outputDirectory: outputDirectory)
             try await validateRegionEffectRendering(project: project, outputDirectory: outputDirectory)
             let chapterCaptionDifference = try await validateChapterCaptionRendering(
@@ -1157,7 +1162,12 @@ enum FocusStudioE2E {
         let paused = TimelineMath.generateZoomSegments(from: [], duration: 10, settings: settings, typingActivity: [
             TypingActivity(time: 1, x: 0.3, y: 0.65), TypingActivity(time: 4, x: 0.3, y: 0.65),
         ])
-        try require(paused.count == 2 && TimelineMath.zoomState(at: 3.2, segments: paused, settings: settings).scale == 1, "long pauses must release zoom and begin a fresh burst when typing resumes")
+        let release = 1 + settings.resolvedTypingZoom.idleDelay + settings.zoomEaseOut
+        try require(paused.count == 2 && release < paused[1].start && paused[0].end < paused[1].start,
+                    "the two typing bursts must have a visible overview interval")
+        let betweenBursts = (release + paused[1].start) / 2
+        try require(TimelineMath.zoomState(at: betweenBursts, segments: paused, settings: settings).scale == 1,
+                    "long pauses must release zoom and begin a fresh burst when typing resumes")
         let changingInputs = TimelineMath.generateZoomSegments(from: [], duration: 6, settings: settings, typingActivity: [
             TypingActivity(time: 1, x: 0.3, y: 0.65), TypingActivity(time: 1.4, x: 0.3, y: 0.65),
             TypingActivity(time: 1.7, x: 0.7, y: 0.35), TypingActivity(time: 2.0, x: 0.7, y: 0.35),
@@ -2493,7 +2503,7 @@ enum FocusStudioE2E {
         }
     }
 
-    private static func makeImageGenerator(for prepared: PreparedProjectVideo) -> AVAssetImageGenerator {
+    static func makeImageGenerator(for prepared: PreparedProjectVideo) -> AVAssetImageGenerator {
         let generator = AVAssetImageGenerator(asset: prepared.asset)
         generator.videoComposition = prepared.videoComposition
         generator.appliesPreferredTrackTransform = true
@@ -2522,7 +2532,7 @@ enum FocusStudioE2E {
         )
     }
 
-    private static func sampledPixels(_ image: CGImage, width: Int, height: Int) -> [UInt8] {
+    static func sampledPixels(_ image: CGImage, width: Int, height: Int) -> [UInt8] {
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         pixels.withUnsafeMutableBytes { bytes in
@@ -2592,17 +2602,18 @@ enum FocusStudioE2E {
     }
 }
 
-private struct SyntheticVideoSpecification {
+struct SyntheticVideoSpecification {
     let width = 960
     let height = 540
     let frameRate = 24
     var duration = 2.4
     var includesAudio = true
     var stationaryCard = false
+    var stationaryCardCutTime: Double?
     let audioSampleRate = 48_000
 }
 
-private enum SyntheticGridVideoWriter {
+enum SyntheticGridVideoWriter {
     static func write(_ specification: SyntheticVideoSpecification, to url: URL) async throws {
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let videoInput = AVAssetWriterInput(
@@ -2665,9 +2676,17 @@ private enum SyntheticGridVideoWriter {
             guard status == kCVReturnSuccess, let pixelBuffer = maybeBuffer else {
                 throw E2EError.pixelBufferCreationFailed(status)
             }
+            var cardFrame = frameIndex
+            if specification.stationaryCard {
+                cardFrame = frameCount / 2
+                if let cut = specification.stationaryCardCutTime,
+                   Double(frameIndex) >= cut * Double(specification.frameRate) {
+                    cardFrame = frameCount * 2 / 5
+                }
+            }
             drawGrid(
                 into: pixelBuffer,
-                frameIndex: specification.stationaryCard ? frameCount / 2 : frameIndex,
+                frameIndex: cardFrame,
                 frameCount: frameCount,
                 width: specification.width,
                 height: specification.height
@@ -3100,7 +3119,7 @@ private struct CaptureSmokeReport: Codable {
     let eventCaptureWarning: String?
 }
 
-private enum E2EError: LocalizedError {
+enum E2EError: LocalizedError {
     case assertionFailed(String)
     case missingOutputDirectoryArgument
     case couldNotAddSyntheticWriterInputs

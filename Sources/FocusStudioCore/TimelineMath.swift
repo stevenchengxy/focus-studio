@@ -257,150 +257,14 @@ public enum TimelineMath {
     public static func zoomState(
         at time: Double,
         segments: [ZoomSegment],
-        settings: ProjectSettings
+        settings: ProjectSettings,
+        discontinuities: [Double] = []
     ) -> ZoomState {
-        evaluatedZoom(at: time, segments: segments, settings: settings).state
+        ZoomCameraPath(segments: segments, settings: settings, discontinuities: discontinuities)
+            .evaluate(at: time).state
     }
 
-    static func evaluatedZoom(
-        at time: Double,
-        segments: [ZoomSegment],
-        settings: ProjectSettings
-    ) -> (state: ZoomState, followSpeed: Double) {
-        var followSpeed = settings.resolvedZoomFollowSpeed
-        guard time.isFinite else { return (ZoomState(), followSpeed) }
-        let active = segments
-            .filter {
-                $0.isEnabled && $0.start.isFinite && $0.end.isFinite
-                    && $0.targetX.isFinite && $0.targetY.isFinite && $0.scale.isFinite
-                    && $0.end > max(0, $0.start) && time >= max(0, $0.start) && time <= $0.end
-            }
-            .sorted {
-                if $0.start == $1.start {
-                    let lhsEvent = $0.automaticSource?.eventTime ?? $0.start
-                    let rhsEvent = $1.automaticSource?.eventTime ?? $1.start
-                    if lhsEvent != rhsEvent { return lhsEvent < rhsEvent }
-                    return $0.id.uuidString < $1.id.uuidString
-                }
-                return $0.start < $1.start
-            }
-            .map { segment in
-                let amount: Double
-                if segment.isInstant {
-                    amount = 1
-                } else {
-                    let timing = ZoomTiming.resolve(segment, settings: settings)
-                    let incoming = zoomCurve(
-                        timing.easeIn > 0 ? ((time - timing.start) / timing.easeIn).clamped(to: 0...1) : 1,
-                        style: settings.screenAnimation,
-                        isEntering: true
-                    )
-                    let outgoing = zoomCurve(
-                        timing.easeOut > 0 ? ((timing.end - time) / timing.easeOut).clamped(to: 0...1) : 1,
-                        style: settings.screenAnimation,
-                        isEntering: false
-                    )
-                    amount = min(incoming, outgoing)
-                }
-                return (segment: segment, amount: amount)
-            }
-
-        guard !active.isEmpty else { return (ZoomState(), followSpeed) }
-
-        // Auto zooms can overlap when clicks happen close together. Combining
-        // their envelopes as a smooth union (1 - Π(1 - amount)) keeps the camera
-        // committed through a handoff and, unlike picking the strongest cue,
-        // never introduces a velocity kink at the moment one cue overtakes
-        // another. Composite scales in timeline order, like focus below: once
-        // the newer cue settles it owns its requested scale, rather than being
-        // averaged with an older overlapping cue for the rest of that cue's life.
-        var union = 1.0
-        var scale = 1.0
-        for entry in active {
-            union *= 1 - entry.amount
-            scale += (max(1, entry.segment.scale) - scale) * entry.amount
-        }
-        let combinedAmount = 1 - union
-
-        // The pan is eased with the same envelope as the scale, starting from
-        // the overview centre. Each cue moves toward the focus point it can
-        // reach at its own full scale, so the camera never chases the source
-        // edge and then stops abruptly when the edge constraint releases.
-        // Folding in timeline order lets a newer click finish at its own target.
-        var focusX = 0.5
-        var focusY = 0.5
-        var focusCoverage = 0.0
-        var rotation = 0.0
-        var offsetX = 0.0
-        var offsetY = 0.0
-        var previousVisible: (x: Double, y: Double)?
-        for entry in active {
-            let fullScale = max(1, entry.segment.scale)
-            let visibleX = clampedFocus(entry.segment.targetX, scale: fullScale)
-            let visibleY = clampedFocus(entry.segment.targetY, scale: fullScale)
-            var weight = entry.amount
-            // Typing cues reclaim the input field at full speed: the viewer is
-            // reading what is being typed, so the camera must already be there.
-            let isTypingCue = entry.segment.automaticSource?.typingActivity?.isEmpty == false
-            if let previousVisible, !entry.segment.isInstant, !isTypingCue {
-                // A hand-off between two zoomed regions pans for longer when the
-                // regions are far apart, so the camera never whips across the
-                // frame. The scale keeps its own envelope; only the focus takes
-                // the extra time, capped so it settles inside the chained overlap.
-                let timing = ZoomTiming.resolve(entry.segment, settings: settings)
-                let distance = hypot(visibleX - previousVisible.x, visibleY - previousVisible.y)
-                let panDuration = timing.easeIn + min(handoffPanExtension, distance * handoffPanSecondsPerUnit)
-                if timing.easeIn > 0, panDuration > timing.easeIn {
-                    let incoming = zoomCurve(
-                        ((time - timing.start) / panDuration).clamped(to: 0...1),
-                        style: settings.screenAnimation,
-                        isEntering: true
-                    )
-                    let outgoing = zoomCurve(
-                        timing.easeOut > 0 ? ((timing.end - time) / timing.easeOut).clamped(to: 0...1) : 1,
-                        style: settings.screenAnimation,
-                        isEntering: false
-                    )
-                    weight = min(incoming, outgoing)
-                }
-            }
-            focusX += (visibleX - focusX) * weight
-            focusY += (visibleY - focusY) * weight
-            // Speed belongs to the visible cues. The overview carries no vote,
-            // so one cue gets its exact rate even partway through its entrance.
-            if weight > 0 {
-                let speed = entry.segment.resolvedZoomFollowSpeed(settings: settings)
-                let retainedCoverage = (1 - weight) * focusCoverage
-                focusCoverage = weight + retainedCoverage
-                if retainedCoverage == 0 {
-                    followSpeed = speed
-                } else {
-                    followSpeed += (speed - followSpeed) * (weight / focusCoverage)
-                }
-            }
-            let motion = motionOffset(
-                for: entry.segment, at: time, settings: settings
-            )
-            // The newer cue takes over progressively, just like the focal
-            // point. An ordinary click therefore also settles an authored move.
-            rotation += (motion.rotation - rotation) * entry.amount
-            offsetX += (motion.x - offsetX) * entry.amount
-            offsetY += (motion.y - offsetY) * entry.amount
-            previousVisible = (visibleX, visibleY)
-        }
-        let state = ZoomState(
-            scale: scale,
-            centerX: clampedFocus(focusX, scale: scale),
-            centerY: clampedFocus(focusY, scale: scale),
-            progress: combinedAmount,
-            rotationRadians: rotation,
-            offsetX: offsetX,
-            offsetY: offsetY
-        )
-        return (state, followSpeed)
-    }
-
-    private static func motionOffset(
+    static func motionOffset(
         for segment: ZoomSegment,
         at time: Double,
         settings: ProjectSettings
@@ -692,13 +556,22 @@ public enum TimelineMath {
         return t * t * t * (t * (t * 6 - 15) + 10)
     }
 
-    /// smootherStep with its velocity peak pulled toward the start (t^0.7):
-    /// the camera commits early and spends most of the move settling. The
-    /// warp exponent stays above 2/3 so velocity and acceleration are both
-    /// zero at t = 0 as well as at t = 1.
+    /// Integrate a smooth acceleration and deceleration around a short constant-speed
+    /// middle. The area under the velocity curve is one, so distance and timing stay
+    /// exact even when a short shot compresses the move.
     public static func cinematicEase(_ value: Double) -> Double {
         let t = value.clamped(to: 0...1)
-        return smootherStep(pow(t, 0.7))
+        let acceleration = 0.34
+        let deceleration = 0.41
+        let cruiseSpeed = 1 / (1 - (acceleration + deceleration) / 2)
+
+        func rampDistance(_ elapsed: Double, duration: Double) -> Double {
+            let u = elapsed / duration
+            return cruiseSpeed * duration * u * u * u * (1 - 0.5 * u)
+        }
+        if t < acceleration { return rampDistance(t, duration: acceleration) }
+        if t > 1 - deceleration { return 1 - rampDistance(1 - t, duration: deceleration) }
+        return cruiseSpeed * (t - acceleration / 2)
     }
 
     /// Envelope of a single cue at a normalized time, exposed for tests and
@@ -720,9 +593,7 @@ public enum TimelineMath {
         let t = value.clamped(to: 0...1)
         switch style {
         case .cinematic:
-            // Entering: quick commit, long settle. Leaving `t` counts down the
-            // remaining fraction, so mirror the curve: the pull-back starts
-            // decisively and lands on the overview without a visible stop.
+            // The exit value counts down. Mirror it so both directions share the same velocity profile.
             return isEntering ? cinematicEase(t) : 1 - cinematicEase(1 - t)
         case .focused:
             // Responsive on the way in, calm on the way back to the overview.
@@ -737,7 +608,7 @@ public enum TimelineMath {
         }
     }
 
-    private static func clampedFocus(_ value: Double, scale: Double) -> Double {
+    static func clampedFocus(_ value: Double, scale: Double) -> Double {
         guard scale > 1 else { return 0.5 }
         let halfVisible = 0.5 / scale
         return value.clamped(to: halfVisible...(1 - halfVisible))

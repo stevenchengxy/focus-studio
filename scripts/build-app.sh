@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="${0:A:h}"
 PROJECT_DIR="${SCRIPT_DIR:h}"
+source "$SCRIPT_DIR/build-registration.zsh"
 REQUESTED_APP_DIR="${FOCUS_STUDIO_APP_DIR:-$PROJECT_DIR/dist/Focus Studio.app}"
 [[ "$REQUESTED_APP_DIR" == /* ]] || { echo "FOCUS_STUDIO_APP_DIR must be an absolute path." >&2; exit 1; }
 REQUESTED_APP_DIR="${REQUESTED_APP_DIR:a}"
@@ -111,6 +112,8 @@ cleanup() {
         mv "$BUILD_STAGE/previous.app" "$APP_DIR"
     fi
     if [[ "$BUILD_STAGE" == "$APP_PARENT/.focusstudio-build."* && -d "$BUILD_STAGE" ]]; then
+        unregister_build_copy "$STAGED_APP"
+        unregister_build_copy "$BUILD_STAGE/previous.app"
         rm -rf -- "$BUILD_STAGE"
     fi
 }
@@ -312,6 +315,7 @@ fi
 if [[ -e "$APP_DIR" ]]; then
     mv "$APP_DIR" "$BUILD_STAGE/previous.app"
 fi
+unregister_build_copy "$STAGED_APP"
 mv "$STAGED_APP" "$APP_DIR"
 echo "$APP_DIR"
 if [[ "$INSTALL_AFTER_BUILD" == true ]]; then

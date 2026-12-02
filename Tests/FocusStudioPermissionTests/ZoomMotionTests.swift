@@ -25,10 +25,17 @@ func zoomMotionFailures() -> [String] {
     let cinematicLate = TimelineMath.cinematicEase(0.998)
     expect(cinematicStart < 1e-4 && 1 - cinematicLate < 1e-4,
            "cinematic ease must start and end with zero velocity (\(cinematicStart), \(cinematicLate))")
-    expect(TimelineMath.cinematicEase(0.5) > TimelineMath.smootherStep(0.5) + 0.12,
-           "cinematic ease must commit earlier than a symmetric smootherStep")
+    let sampleStep = 1.0 / 240
+    let normalizedSteps = (0..<240).map { index in
+        let t = Double(index) * sampleStep
+        return (TimelineMath.cinematicEase(t + sampleStep) - TimelineMath.cinematicEase(t)) / sampleStep
+    }
+    expect((0.49...0.55).contains(TimelineMath.cinematicEase(0.5)) && normalizedSteps.max()! <= 1.61,
+           "the cinematic move spreads its travel across the shot without an early speed peak")
+    expect(normalizedSteps.first! < 0.001 && normalizedSteps.last! < 0.001,
+           "the camera must accelerate from and decelerate to rest")
     let cinematicOut = TimelineMath.transitionAmount(0.5, style: .cinematic, isEntering: false)
-    expect(cinematicOut < 0.5, "cinematic zoom-out must release quickly and settle gently")
+    expect(cinematicOut < 0.5, "cinematic zoom-out uses the mirrored distance curve")
 
     var settings = ProjectSettings()
     expect(settings.screenAnimation == .cinematic, "new projects default to the Cinematic curve")
@@ -193,15 +200,40 @@ func zoomMotionFailures() -> [String] {
     let crossSamples = stride(from: 1.4, through: 2.2, by: step).map {
         TimelineMath.zoomState(at: $0, segments: overlapping, settings: settings)
     }
-    // The union envelope is never weaker than the strongest single cue, so the
-    // dip can only be shallower than the old "strongest cue wins" rule.
-    for time in stride(from: 1.4, through: 2.2, by: step) {
-        let outgoing = TimelineMath.transitionAmount((2 - time) / 0.5, style: settings.screenAnimation, isEntering: false)
-        let incoming = TimelineMath.transitionAmount((time - 1.6) / 0.5, style: settings.screenAnimation, isEntering: true)
-        let strongest = 1 + max(outgoing, incoming)
-        let blended = TimelineMath.zoomState(at: time, segments: overlapping, settings: settings).scale
-        expect(blended >= strongest - 1e-9, "blended scale fell below the strongest cue at \(time): \(blended) < \(strongest)")
-    }
+    expect(crossSamples.allSatisfy { abs($0.scale - 2) < 1e-9 },
+           "even a short automatic overlap should pan at the held zoom, without a second entrance")
+
+    let manualAccent = ZoomSegment(start: 2.65, end: 2.9, targetX: 0.7, targetY: 0.4,
+                                   scale: 2.4, kind: .manual, isInstant: true)
+    let mixed = overlapping + [manualAccent]
+    let beforeAccent = TimelineMath.zoomState(at: 1.8, segments: mixed, settings: settings)
+    let withoutAccent = TimelineMath.zoomState(at: 1.8, segments: overlapping, settings: settings)
+    expect(abs(beforeAccent.scale - withoutAccent.scale) < 1e-9 &&
+           abs(beforeAccent.centerX - withoutAccent.centerX) < 1e-9,
+           "adding a later manual accent must not change earlier automatic handoffs")
+    expect(abs(TimelineMath.zoomState(at: manualAccent.start, segments: mixed, settings: settings).scale - 2.4) < 1e-9,
+           "an authored instant accent takes over on its first frame")
+
+    // New targets can arrive before the first zoom has finished. The group must
+    // keep the original entrance pace instead of accelerating with each click.
+    let burst = [
+        ZoomSegment(start: 0, end: 2.2, targetX: 0.35, targetY: 0.5, scale: 2),
+        ZoomSegment(start: 0.12, end: 2.4, targetX: 0.45, targetY: 0.5, scale: 2),
+        ZoomSegment(start: 0.24, end: 3, targetX: 0.65, targetY: 0.5, scale: 2),
+    ]
+    let entranceError = (0...120).map { frame in
+        let time = Double(frame) / 240
+        let single = TimelineMath.zoomState(at: time, segments: [burst[0]], settings: settings)
+        let chain = TimelineMath.zoomState(at: time, segments: burst, settings: settings)
+        return abs(single.scale - chain.scale)
+    }.max() ?? 0
+    expect(entranceError < 1e-9, "rapid clicks must not accelerate the original zoom-in")
+    let seamTime = overlapping[0].end
+    let beforeSeam = TimelineMath.zoomState(at: seamTime - 0.000001, segments: overlapping, settings: settings)
+    let afterSeam = TimelineMath.zoomState(at: seamTime + 0.000001, segments: overlapping, settings: settings)
+    expect(abs(afterSeam.centerX - beforeSeam.centerX) < 0.00001,
+           "the end of an older cue must not snap a partially completed pan forward")
+
     // Chained overlap (what generateZoomSegments produces): committed throughout.
     let chainedOverlap = [
         ZoomSegment(start: 0, end: 2.6, targetX: 0.3, targetY: 0.5, scale: 2),
@@ -376,12 +408,12 @@ func zoomMotionFailures() -> [String] {
     let pacedClicks = [ClickEvent(time: 1, x: 0.5, y: 0.5, button: .left)]
     let defaultZooms = TimelineMath.generateZoomSegments(from: pacedClicks, duration: 10, settings: defaults)
     let defaultTiming = ZoomTiming.resolve(defaultZooms[0], settings: defaults)
-    expect(abs(defaultTiming.easeIn - 0.7) < 1e-9 && abs(defaultTiming.hold - 1.4) < 1e-9
-           && abs(defaultTiming.easeOut - 0.8) < 1e-9,
-           "new clicks get 0.7 seconds in, 1.4 seconds of actual full zoom, and 0.8 seconds out")
+    expect(abs(defaultTiming.easeIn - 0.95) < 1e-9 && abs(defaultTiming.hold - 1.6) < 1e-9
+           && abs(defaultTiming.easeOut - 1.10) < 1e-9,
+           "new clicks get a 0.95 s entrance, a 1.6 s readable hold and a 1.1 s exit")
     let edgeClicks = [0.02, 9.8].map { ClickEvent(time: $0, x: 0.5, y: 0.5, button: .left) }
     let edgeZooms = TimelineMath.generateZoomSegments(from: edgeClicks, duration: 10, settings: defaults)
-    expect(abs(ZoomTiming.resolve(edgeZooms[0], settings: defaults).hold - 1.4) < 1e-9,
+    expect(abs(ZoomTiming.resolve(edgeZooms[0], settings: defaults).hold - defaults.zoomHold) < 1e-9,
            "a lead-in clipped at zero does not consume any full-zoom hold")
     let tailTiming = ZoomTiming.resolve(edgeZooms[1], settings: defaults)
     expect(tailTiming.hold > 0 && tailTiming.easeIn > 0 && tailTiming.easeOut > 0 && tailTiming.end <= 10,
@@ -445,7 +477,7 @@ func zoomMotionFailures() -> [String] {
     disabledSuccessor.zoomSegments[1].isEnabled = false
     TimelineMath.applyRelaxedZoomPacing(in: &disabledSuccessor)
     let enabledTiming = ZoomTiming.resolve(disabledSuccessor.zoomSegments[0], settings: disabledSuccessor.settings)
-    expect(abs(enabledTiming.end - 3.9) < 1e-9 && abs(enabledTiming.hold - 1.4) < 1e-9,
+    expect(abs(enabledTiming.end - (1 + defaults.zoomEaseIn + defaults.zoomHold + defaults.zoomEaseOut)) < 1e-9 && abs(enabledTiming.hold - defaults.zoomHold) < 1e-9,
            "a disabled successor cannot truncate the enabled cue's readable hold")
     var typingProject = RecordingProject(title: "Typing hold", sourceVideoPath: "synthetic.mp4", duration: 10,
         sourceWidth: 960, sourceHeight: 540, typingActivity: [TypingActivity(time: 2, x: 0.5, y: 0.5)],
@@ -479,5 +511,5 @@ func zoomMotionFailures() -> [String] {
     } catch {
         failures.append("older project settings must still decode: \(error)")
     }
-    return failures
+    return failures + retainedZoomMotionFailures()
 }

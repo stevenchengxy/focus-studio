@@ -152,13 +152,6 @@ public struct DemoTimelineEdit: Sendable {
                 var copy = segment
                 if index > 0 { copy.id = UUID() }
                 copy.start = piece.start; copy.end = piece.end
-                // Freeze the source's effective visibility as well as timing:
-                // an automatic cue hidden by the global switch must not become
-                // visible merely because the cut turns it into a manual cue.
-                copy.isEnabled = segment.isEnabled && (segment.kind == .manual || original.settings.autoZoomEnabled)
-                // These are now authored cuts. Regeneration must not restore
-                // a removed hold or coalesce two separate shots.
-                copy.kind = .manual
                 if let source = segment.automaticSource ?? (segment.kind == .automatic ? ZoomAutomaticSource(start: segment.start, targetX: segment.targetX, targetY: segment.targetY, originalEnd: segment.end) : nil) {
                     let clicks = (source.clickIDs ?? []).filter { id in result.resolvedClickEvents.contains { $0.id == id } }
                     let typing = source.typingActivity?.compactMap { activity -> TypingActivity? in
@@ -171,9 +164,7 @@ public struct DemoTimelineEdit: Sendable {
                         eventTime: source.eventTime.flatMap(mappedTime), clickIDs: source.clickIDs == nil ? nil : clicks,
                         typingActivity: typing, originalEnd: source.originalEnd.flatMap(mappedTime) ?? piece.end)
                 }
-                let length = piece.duration
-                copy.zoomEaseIn = min(copy.zoomEaseIn ?? original.settings.zoomEaseIn, length / 2)
-                copy.zoomEaseOut = min(copy.zoomEaseOut ?? original.settings.zoomEaseOut, length / 2)
+                copy.freezeCamera(from: segment, settings: original.settings)
                 return copy
             }
         }.sorted { $0.start < $1.start }

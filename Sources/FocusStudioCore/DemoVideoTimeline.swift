@@ -640,10 +640,6 @@ private func remapMetadata(_ original: RecordingProject, through spans: [TimeSpa
             if !pieces.isEmpty { copy.id = UUID() }
             copy.start = span.translated(lower)
             copy.end = span.translated(upper)
-            copy.isEnabled = zoom.isEnabled && (zoom.kind == .manual || original.settings.autoZoomEnabled)
-            copy.kind = .manual
-            copy.zoomEaseIn = min(copy.zoomEaseIn ?? original.settings.zoomEaseIn, (copy.end - copy.start) / 2)
-            copy.zoomEaseOut = min(copy.zoomEaseOut ?? original.settings.zoomEaseOut, (copy.end - copy.start) / 2)
             if let source = zoom.automaticSource ?? (zoom.kind == .automatic
                 ? ZoomAutomaticSource(start: zoom.start, targetX: zoom.targetX,
                     targetY: zoom.targetY, originalEnd: zoom.end) : nil) {
@@ -667,6 +663,7 @@ private func remapMetadata(_ original: RecordingProject, through spans: [TimeSpa
                     clickIDs: clickIDs, typingActivity: typing,
                     originalEnd: source.originalEnd.flatMap { span.maps($0) ? span.translated($0) : nil } ?? copy.end)
             }
+            copy.freezeCamera(from: zoom, settings: original.settings)
             pieces.append(copy)
         }
         return pieces

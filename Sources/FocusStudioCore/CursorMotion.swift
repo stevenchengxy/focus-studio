@@ -359,7 +359,7 @@ public enum CursorFollow {
             // it as a new destination, even if it landed off screen.
             if abs(pointer - position) <= half * limit {
                 catchingJump = false
-            } else if !catchingJump && abs(pointer - (previousPointer ?? position)) > half * 0.20 {
+            } else if let previousPointer, !catchingJump, abs(pointer - previousPointer) > half * 0.20 {
                 catchingJump = true
                 direction = 0
                 pendingDirection = 0
@@ -436,18 +436,23 @@ public enum CursorFollow {
         from start: Double, through end: Double,
         segments: [ZoomSegment], settings: ProjectSettings, cursor: [CursorSample],
         strength: Double, sourceCrop: SourceCropInsets,
-        discontinuities: [Double] = [], cursorIsAvailable: ((Double) -> Bool)? = nil
+        discontinuities: [Double] = [], cursorIsAvailable: ((Double) -> Bool)? = nil,
+        preparedCamera: ZoomCameraPath? = nil
     ) -> [Sample] {
         let strength = strength.isFinite ? strength.clamped(to: 0...1) : 0
         let cues = segments.filter { $0.isEnabled && $0.start.isFinite && $0.end.isFinite }
             .sorted { $0.start < $1.start }
         guard strength > 0, start.isFinite, end.isFinite, end > start, !cursor.isEmpty, !cues.isEmpty else { return [] }
 
-        let cuts = Set(discontinuities.filter { $0.isFinite && (start...end).contains($0) }).sorted()
+        let camera = preparedCamera ?? ZoomCameraPath(segments: cues, settings: settings, discontinuities: discontinuities)
+        // This simulation already starts with zero momentum. A trace may mark
+        // its first sample as a cut; skipping that observation would delay the
+        // initial follow decision by a frame after an otherwise unchanged trim.
+        let cuts = Set(discontinuities.filter { $0.isFinite && $0 > start && $0 <= end }).sorted()
         // A cut is a step, not a pan over the surrounding 60 Hz interval.
         // Represent both sides so preview seeks and off-grid output frames
         // cannot interpolate the previous shot's framing into the next shot.
-        let cutEdges = cuts.flatMap { $0 > start ? [$0.nextDown, $0] : [$0] }
+        let cutEdges = cuts.flatMap { [$0.nextDown, $0] }
         // Exact shot edges plus the original 60 Hz grid, including for cuts
         // between ticks. A fractional cut must not re-time every later frame.
         let firstInteriorFrame = Int((start * sampleRate + 1e-9).rounded(.down)) + 1
@@ -485,7 +490,7 @@ public enum CursorFollow {
                 nextCue += 1
             }
             active.removeAll { $0.end < time }
-            let (zoom, followSpeed) = TimelineMath.evaluatedZoom(at: time, segments: active, settings: settings)
+            let (zoom, followSpeed) = camera.evaluate(at: time)
             let crossedCut = nextCut < cuts.count && cuts[nextCut] <= time
             while nextCut < cuts.count, cuts[nextCut] <= time { nextCut += 1 }
             let available = cursorIsAvailable?(time) ?? true
@@ -513,7 +518,7 @@ public enum CursorFollow {
                 // A stationary pointer must not steer an authored entrance or
                 // handoff. During an automatic move a traveling pointer can
                 // already be leaving the shot before the entrance is complete.
-                let followTransition = movedDuringTransition && !active.contains { $0.kind == .manual }
+                let followTransition = movedDuringTransition && !active.contains { $0.kind == .manual && $0.automaticEntrance == nil }
                 if transitioning && !followTransition {
                     followSince = nil
                     let release = zoom.scale < previous.scale

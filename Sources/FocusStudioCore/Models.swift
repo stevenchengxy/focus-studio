@@ -174,6 +174,13 @@ public enum ZoomMotionPreset: String, Codable, Sendable, CaseIterable {
     case softDrift
 }
 
+/// Preserves how an automatic move arrived when an edit freezes its timing.
+/// An unmarked manual cue always keeps its independently authored camera.
+public enum RetainedZoomEntrance: String, Codable, Sendable {
+    case inherited
+    case explicit
+}
+
 /// Identifies the captured cue which a hand-edited block has taken over.
 /// This prevents later automatic regeneration from putting the original cue
 /// back underneath the user's shorter, moved, or disabled manual block.
@@ -189,6 +196,7 @@ public struct ZoomAutomaticSource: Codable, Hashable, Sendable {
     public var typingActivity: [TypingActivity]?
     /// Original pre-edit end used only to migrate cues without exact members.
     public var originalEnd: Double?
+    public var retainedZoomEntrance: RetainedZoomEntrance?
 
     public init(
         start: Double,
@@ -299,6 +307,29 @@ public struct ZoomSegment: Codable, Hashable, Sendable, Identifiable {
         try values.encodeIfPresent(zoomFollowSpeed, forKey: .zoomFollowSpeed)
         try values.encode(motionPreset, forKey: .motionPreset)
         try values.encodeIfPresent(automaticSource, forKey: .automaticSource)
+    }
+
+    var automaticEntrance: RetainedZoomEntrance? {
+        if isInstant { return nil }
+        if kind == .automatic { return zoomEaseIn == nil ? .inherited : .explicit }
+        return automaticSource?.retainedZoomEntrance
+    }
+
+    /// A derived clip owns its timeline. Preserve the original camera intent and
+    /// its effective timings without allowing regeneration to replace the copy.
+    mutating func freezeCamera(from original: ZoomSegment, settings: ProjectSettings) {
+        kind = .manual
+        isEnabled = original.isEnabled && (original.kind == .manual || settings.autoZoomEnabled)
+        automaticSource?.retainedZoomEntrance = original.automaticEntrance
+        if !original.isInstant, abs((end - start) - (original.end - original.start)) < 1e-8 {
+            let timing = ZoomTiming.resolve(original, settings: settings)
+            zoomEaseIn = timing.easeIn
+            zoomEaseOut = timing.easeOut
+        } else {
+            let half = (end - start) / 2
+            zoomEaseIn = min(original.zoomEaseIn ?? settings.zoomEaseIn, half)
+            zoomEaseOut = min(original.zoomEaseOut ?? settings.zoomEaseOut, half)
+        }
     }
 
     public func resolvedZoomFollowSpeed(settings: ProjectSettings) -> Double {
@@ -751,9 +782,9 @@ public struct CaptionStyle: Codable, Hashable, Sendable {
 }
 
 public struct ProjectSettings: Codable, Hashable, Sendable {
-    public static let defaultZoomEaseIn = 0.7
-    public static let defaultZoomHold = 1.4
-    public static let defaultZoomEaseOut = 0.8
+    public static let defaultZoomEaseIn = 0.95
+    public static let defaultZoomHold = 1.6
+    public static let defaultZoomEaseOut = 1.10
     public var autoZoomEnabled = true
     public var zoomScale = 1.75
     public var zoomLeadIn = 0.10

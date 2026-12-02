@@ -65,6 +65,14 @@ struct AppInstallationResult: Sendable {
     var replacedApps: [InstalledApp] = []
 }
 
+private struct InstallationBackup: Codable {
+    let originalPath: String
+    let backupName: String
+    let version: String
+    let build: String
+    let fingerprint: String
+}
+
 /// Shared by the native installation panel and the explicit command-line installer.
 /// Only discovers top-level application bundles in the configured Applications
 /// folders. Never kills apps, modifies user projects, or downloads updates.
@@ -76,6 +84,7 @@ struct AppInstaller: @unchecked Sendable {
     let isRunning: @Sendable (URL) -> Bool
     let prepareVerifiedCopy: @Sendable (URL, InstalledApp) throws -> Void
     let verifyAfterReplacement: @Sendable (URL) throws -> Void
+    private let recycleRecovery: @Sendable (URL) throws -> Void
     private let files = FileManager.default
 
     init(
@@ -84,7 +93,10 @@ struct AppInstaller: @unchecked Sendable {
         validateSignature: @escaping @Sendable (URL) throws -> Void = { try Self.checkSignature($0) },
         isRunning: @escaping @Sendable (URL) -> Bool,
         prepareVerifiedCopy: @escaping @Sendable (URL, InstalledApp) throws -> Void = { _, _ in },
-        verifyAfterReplacement: @escaping @Sendable (URL) throws -> Void = { _ in }
+        verifyAfterReplacement: @escaping @Sendable (URL) throws -> Void = { _ in },
+        recycleRecovery: @escaping @Sendable (URL) throws -> Void = {
+            try FileManager.default.trashItem(at: $0, resultingItemURL: nil)
+        }
     ) {
         self.destination = destination.standardizedFileURL
         // An isolated/custom destination must never discover real installations.
@@ -96,11 +108,16 @@ struct AppInstaller: @unchecked Sendable {
         self.isRunning = isRunning
         self.prepareVerifiedCopy = prepareVerifiedCopy
         self.verifyAfterReplacement = verifyAfterReplacement
+        self.recycleRecovery = recycleRecovery
     }
 
     func inspect(_ appURL: URL) throws -> InstalledApp {
+        try inspectBundle(appURL, withExtension: "app")
+    }
+
+    private func inspectBundle(_ appURL: URL, withExtension suffix: String) throws -> InstalledApp {
         let url = appURL.standardizedFileURL
-        guard url.isFileURL, url.pathExtension == "app", try isRegularDirectory(url) else {
+        guard url.isFileURL, url.pathExtension == suffix, try isRegularDirectory(url) else {
             throw AppInstallationError(key: "Choose a valid Focus Studio app bundle.")
         }
         let infoURL = url.appendingPathComponent("Contents/Info.plist")
@@ -230,10 +247,14 @@ struct AppInstaller: @unchecked Sendable {
             }
         }
         // Preserve the original locations even if the process is interrupted.
-        let recovery = backups.map { ["originalPath": $0.app.url.path, "backupName": $0.url.lastPathComponent,
-                                      "version": $0.app.release.version, "build": $0.app.release.build] }
-        try PropertyListSerialization.data(fromPropertyList: recovery, format: .xml, options: 0)
-            .write(to: stage.appendingPathComponent("recovery.plist"), options: .atomic)
+        let recovery = backups.map {
+            InstallationBackup(originalPath: $0.app.url.path, backupName: $0.url.lastPathComponent,
+                               version: $0.app.release.version, build: $0.app.release.build, fingerprint: $0.app.fingerprint)
+        }
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .xml
+        let journal = try encoder.encode(recovery)
+        try journal.write(to: stage.appendingPathComponent("recovery.plist"), options: .atomic)
         // Re-discover as well as re-verify: another copy may have appeared or been
         // upgraded while the candidate was copying. No old app has moved yet.
         try requireStoppedCopies()
@@ -269,6 +290,14 @@ struct AppInstaller: @unchecked Sendable {
             // Keep every replaced bundle recoverable without leaving additional
             // launchable *.app copies in either Applications folder.
             preserveStage = !movedBackups.isEmpty
+            if preserveStage {
+                // A missing receipt deliberately leaves an interrupted or legacy transaction alone.
+                // Failure to recycle a backup must never roll back a working installation.
+                let receipt = completionReceipt(for: stage, journal: journal)
+                if (try? receipt.write(to: stage.appendingPathComponent("completed"), options: .atomic)) != nil {
+                    recycleOlderRecoveries(keeping: stage, replacedDestination: movedBackups.contains { identityPath($0.app.url) == identityPath(destination) })
+                }
+            }
             return AppInstallationResult(app: installed, backupURL: movedBackups.first?.url, didInstall: true,
                                          backupURLs: movedBackups.map(\.url), replacedApps: movedBackups.map(\.app))
         } catch {
@@ -286,6 +315,85 @@ struct AppInstaller: @unchecked Sendable {
             }
             throw error
         }
+    }
+
+    private func completionReceipt(for stage: URL, journal: Data) -> Data {
+        var hash = SHA256()
+        hash.update(data: Data(identityPath(stage).utf8))
+        hash.update(data: journal)
+        return Data(hash.finalize())
+    }
+
+    private func recycleOlderRecoveries(keeping latest: URL, replacedDestination: Bool) {
+        let parent = destination.deletingLastPathComponent()
+        guard (try? canRecycle(latest, replacedDestination: true)) == true,
+              let entries = try? files.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) else { return }
+        let prefix = ".focusstudio-install-"
+        for stage in entries where stage.lastPathComponent.hasPrefix(prefix) && stage.lastPathComponent != latest.lastPathComponent {
+            guard UUID(uuidString: String(stage.lastPathComponent.dropFirst(prefix.count))) != nil,
+                  (try? canRecycle(stage, replacedDestination: replacedDestination)) == true,
+                  !hasRunningExecutable(in: stage) else { continue }
+            try? recycleRecovery(stage)
+        }
+    }
+
+    // A stdio MCP helper can outlive the UI and keep executing from a moved bundle.
+    // Launch Services does not track these processes. Ask the kernel for the executable's current path.
+    private func hasRunningExecutable(in stage: URL) -> Bool {
+        let processType = UInt32(PROC_ALL_PIDS)
+        let stride = MemoryLayout<pid_t>.stride
+        let estimate = proc_listpids(processType, 0, nil, 0)
+        guard estimate > 0 else { return true }
+        var pids = [pid_t](repeating: 0, count: Int(estimate) / stride + 64)
+        let count = pids.withUnsafeMutableBytes {
+            proc_listpids(processType, 0, $0.baseAddress, Int32($0.count))
+        }
+        guard count > 0, Int(count) < pids.count * stride else { return true }
+        // Foundation shortens /private/var to /var, unlike proc_pidpath.
+        guard let resolved = realpath(stage.path, nil) else { return true }
+        defer { free(resolved) }
+        let prefix = String(cString: resolved) + "/"
+        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        for pid in pids.prefix(Int(count) / stride) where pid > 0 {
+            if proc_pidpath(pid, &path, UInt32(path.count)) > 0, String(cString: path).hasPrefix(prefix) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func canRecycle(_ stage: URL, replacedDestination: Bool) throws -> Bool {
+        func owns(_ url: URL, type: FileAttributeType) throws -> Bool {
+            let attributes = try files.attributesOfItem(atPath: url.path)
+            return attributes[.type] as? FileAttributeType == type
+                && (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == geteuid()
+        }
+        let journalURL = stage.appendingPathComponent("recovery.plist")
+        let receiptURL = stage.appendingPathComponent("completed")
+        let permissions = try files.attributesOfItem(atPath: stage.path)[.posixPermissions] as? NSNumber
+        guard let permissions, permissions.uint16Value & 0o077 == 0,
+              try owns(stage, type: .typeDirectory), try owns(receiptURL, type: .typeRegular),
+              try owns(journalURL, type: .typeRegular) else { return false }
+        let journal = try Data(contentsOf: journalURL)
+        guard try Data(contentsOf: receiptURL) == completionReceipt(for: stage, journal: journal) else { return false }
+        let backups = try PropertyListDecoder().decode([InstallationBackup].self, from: journal)
+        let contents = try files.contentsOfDirectory(atPath: stage.path)
+        guard !backups.isEmpty, Set(contents) == Set(backups.map(\.backupName) + ["completed", "recovery.plist"]) else { return false }
+        let allowedParents = Set((searchDirectories + [destination.deletingLastPathComponent()]).map(identityPath))
+        for (index, backup) in backups.enumerated() {
+            let original = URL(fileURLWithPath: backup.originalPath)
+            let expectedName = index == 0 ? "previous.bundle" : "previous-\(index).bundle"
+            // A follow-up merge of a renamed copy must preserve the last rollback of the canonical app.
+            guard backup.backupName == expectedName, original.pathExtension == "app",
+                  allowedParents.contains(identityPath(original.deletingLastPathComponent())),
+                  replacedDestination || identityPath(original) != identityPath(destination) else { return false }
+            let archived = stage.appendingPathComponent(expectedName)
+            guard try owns(archived, type: .typeDirectory), !isRunning(archived) else { return false }
+            let app = try inspectBundle(archived, withExtension: "bundle")
+            guard app.fingerprint == backup.fingerprint, app.release.version == backup.version,
+                  app.release.build == backup.build else { return false }
+        }
+        return true
     }
 
     private func identityPath(_ url: URL) -> String {
