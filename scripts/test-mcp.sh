@@ -61,14 +61,20 @@ python3 "$PROJECT_DIR/Tests/MCPTests/mcp_client.py" "$HELPER" \
 # From Focus Studio.app/Contents/MacOS the helper reports the app's version,
 # whatever the executable's name, and also when started through a symlink
 # (a PATH shortcut, a Homebrew cask binary), which Bundle.main does not follow.
-BUNDLE_PROBE="$TEST_DIR/bundle-probe/Focus Studio.app"
+source "$SCRIPT_DIR/build-registration.zsh"
+PROBE_DIR="$(mktemp -d -t focus-studio-mcp-probe)"
+BUNDLE_PROBE="$PROBE_DIR/Focus Studio.app"
+cleanup_bundle_probe() {
+    unregister_build_copy "$BUNDLE_PROBE"
+    rm -rf -- "$PROBE_DIR"
+}
+trap cleanup_bundle_probe EXIT
 APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PROJECT_DIR/Resources/Info.plist")"
-rm -rf -- "$TEST_DIR/bundle-probe"
-mkdir -p "$BUNDLE_PROBE/Contents/MacOS" "$TEST_DIR/bundle-probe/bin"
+mkdir -p "$BUNDLE_PROBE/Contents/MacOS" "$PROBE_DIR/bin"
 cp "$PROJECT_DIR/Resources/Info.plist" "$BUNDLE_PROBE/Contents/Info.plist"
 cp "$HELPER" "$BUNDLE_PROBE/Contents/MacOS/focus-studio-mcp"
-ln -s "$BUNDLE_PROBE/Contents/MacOS/focus-studio-mcp" "$TEST_DIR/bundle-probe/bin/focus-studio-mcp"
-for probe in "$BUNDLE_PROBE/Contents/MacOS/focus-studio-mcp" "$TEST_DIR/bundle-probe/bin/focus-studio-mcp"; do
+ln -s "$BUNDLE_PROBE/Contents/MacOS/focus-studio-mcp" "$PROBE_DIR/bin/focus-studio-mcp"
+for probe in "$BUNDLE_PROBE/Contents/MacOS/focus-studio-mcp" "$PROBE_DIR/bin/focus-studio-mcp"; do
     python3 "$PROJECT_DIR/Tests/MCPTests/mcp_client.py" "$probe" \
       --catalog "$TEST_DIR/catalog.json" \
       --fixture "$PROJECT_DIR/Tests/MCPTests/v1-tools.txt" \

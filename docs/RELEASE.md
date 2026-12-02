@@ -32,14 +32,14 @@ Run `./scripts/build-app.sh` on macOS with current Command Line Tools (Swift 6.1
 
 The default is Universal 2. For local iteration only, `FOCUS_STUDIO_ARCHS=native ./scripts/build-app.sh` builds the host architecture. `arm64` and `x86_64` are also supported. The packaging script requires both slices.
 
-To leave a running app untouched, build and package a separate candidate:
+For a release, run `./scripts/package-release.sh`. It builds in a temporary directory and retains the DMG, ZIP and checksums. If you need a runnable development build as well, reuse one candidate path:
 
 ```sh
-FOCUS_STUDIO_APP_DIR="$PWD/dist/candidates/1.12.0/Focus Studio.app" ./scripts/build-app.sh
-FOCUS_STUDIO_APP_DIR="$PWD/dist/candidates/1.12.0/Focus Studio.app" ./scripts/package-release.sh --skip-build
+FOCUS_STUDIO_APP_DIR="$PWD/dist/candidate/Focus Studio.app" ./scripts/build-app.sh
+FOCUS_STUDIO_APP_DIR="$PWD/dist/candidate/Focus Studio.app" ./scripts/package-release.sh --skip-build
 ```
 
-The override must be an absolute, non-symlink path inside this checkout's `dist` directory and end in `Focus Studio.app`. Its parent is created when needed; staging and replacement are restricted to that selected parent. The default remains `dist/Focus Studio.app`. Building a candidate does not launch it or replace the default running bundle. `package-release.sh` reads the same variable, so the second command packages the candidate; its outputs still go to `dist/releases/`, where a previous package with the same name is replaced.
+The override must be an absolute, non-symlink path inside this checkout's `dist` directory and end in `Focus Studio.app`. A standalone `build-app.sh` defaults to `dist/Focus Studio.app`. With `--skip-build`, the packager reads the selected development bundle and writes the packages to `dist/releases/`.
 
 ## The MCP helper (1.12)
 
@@ -60,9 +60,9 @@ The native installation panel and CLI share `AppInstallation.swift`. They instal
 
 ```sh
 # Read-only inspection; no installation, process termination or app launch:
-zsh scripts/install-app.sh "$PWD/dist/candidates/1.12.0/Focus Studio.app" --check
+zsh scripts/install-app.sh "$PWD/dist/candidate/Focus Studio.app" --check
 # Explicitly authorized installation, after finishing work in the installed app:
-zsh scripts/install-app.sh "$PWD/dist/candidates/1.12.0/Focus Studio.app" --yes
+zsh scripts/install-app.sh "$PWD/dist/candidate/Focus Studio.app" --yes
 # Optional one-command build + explicit installation:
 ./scripts/build-app.sh --install
 ```

@@ -3,7 +3,24 @@ set -euo pipefail
 
 SCRIPT_DIR="${0:A:h}"
 PROJECT_DIR="${SCRIPT_DIR:h}"
-REQUESTED_APP_DIR="${FOCUS_STUDIO_APP_DIR:-$PROJECT_DIR/dist/Focus Studio.app}"
+source "$SCRIPT_DIR/build-registration.zsh"
+mkdir -p "$PROJECT_DIR/dist/releases"
+PACKAGE_STAGE="$(mktemp -d "$PROJECT_DIR/dist/.focusstudio-package.XXXXXX")"
+PAYLOAD="$PACKAGE_STAGE/Focus Studio"
+cleanup() {
+    if [[ "$PACKAGE_STAGE" == "$PROJECT_DIR/dist/.focusstudio-package."* && -d "$PACKAGE_STAGE" ]]; then
+        unregister_build_copy "$PAYLOAD/Focus Studio.app"
+        unregister_build_copy "$PACKAGE_STAGE/unpacked/Focus Studio/Focus Studio.app"
+        rm -rf -- "$PACKAGE_STAGE"
+    fi
+}
+trap cleanup EXIT
+
+if [[ -z "${1:-}" && -z "${FOCUS_STUDIO_APP_DIR:-}" ]]; then
+    REQUESTED_APP_DIR="$PAYLOAD/Focus Studio.app"
+else
+    REQUESTED_APP_DIR="${FOCUS_STUDIO_APP_DIR:-$PROJECT_DIR/dist/Focus Studio.app}"
+fi
 [[ "$REQUESTED_APP_DIR" == /* ]] || { echo "FOCUS_STUDIO_APP_DIR must be an absolute path." >&2; exit 1; }
 REQUESTED_APP_DIR="${REQUESTED_APP_DIR:a}"
 APP_DIR="${REQUESTED_APP_DIR:A}"
@@ -21,7 +38,7 @@ fi
 
 case "${1:-}" in
     --skip-build) ;;
-    "") FOCUS_STUDIO_ARCHS=universal "$SCRIPT_DIR/build-app.sh" ;;
+    "") FOCUS_STUDIO_APP_DIR="$APP_DIR" FOCUS_STUDIO_ARCHS=universal "$SCRIPT_DIR/build-app.sh" ;;
     *) echo "Usage: package-release.sh [--skip-build]" >&2; exit 1 ;;
 esac
 "$SCRIPT_DIR/verify-release.sh" "$APP_DIR" --require-universal
@@ -52,19 +69,12 @@ if [[ -n "$NOTARY_PROFILE" ]]; then
     RELEASE_KIND="notarized"
 fi
 
-mkdir -p "$PROJECT_DIR/dist/releases"
-PACKAGE_STAGE="$(mktemp -d "$PROJECT_DIR/dist/.focusstudio-package.XXXXXX")"
-cleanup() {
-    if [[ "$PACKAGE_STAGE" == "$PROJECT_DIR/dist/.focusstudio-package."* && -d "$PACKAGE_STAGE" ]]; then
-        rm -rf -- "$PACKAGE_STAGE"
-    fi
-}
-trap cleanup EXIT
 PACKAGE_NAME="Focus-Studio-$VERSION-universal-$RELEASE_KIND"
-PAYLOAD="$PACKAGE_STAGE/Focus Studio"
 NOTES="$PAYLOAD/Installation Notes"
 mkdir -p "$NOTES"
-ditto "$APP_DIR" "$PAYLOAD/Focus Studio.app"
+if [[ "$APP_DIR" != "$PAYLOAD/Focus Studio.app" ]]; then
+    ditto "$APP_DIR" "$PAYLOAD/Focus Studio.app"
+fi
 cp "$PROJECT_DIR/docs/INSTALL.md" "$NOTES/INSTALL.md"
 cp "$PROJECT_DIR/docs/INSTALL-FIRST.txt" "$NOTES/INSTALL-FIRST.txt"
 cp "$APP_DIR/Contents/Resources/ThirdPartyNotices.txt" "$NOTES/ThirdPartyNotices.txt"

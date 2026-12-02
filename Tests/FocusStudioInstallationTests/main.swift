@@ -4,6 +4,10 @@ import Foundation
 @main
 enum InstallationTests {
     static func main() throws {
+        if CommandLine.arguments.dropFirst().first == "--hold-mcp-session" {
+            _ = FileHandle.standardInput.readDataToEndOfFile()
+            return
+        }
         let files = FileManager.default
         let root = files.temporaryDirectory.appendingPathComponent("FocusStudio-Installation-\(UUID())", isDirectory: true)
         try files.createDirectory(at: root, withIntermediateDirectories: false)
@@ -147,6 +151,67 @@ enum InstallationTests {
         let consolidated = try canonicalRunning.install(from: mergeDestination)
         expect(consolidated.didInstall && !files.fileExists(atPath: redundant.path))
         expect(files.fileExists(atPath: mergeDestination.path))
+
+        // Use a private bin for this test. Neither the installed Mac app nor the user's Trash participates.
+        let rotationDestination = try fixture("rotation/Applications", "1.0", "1")
+        let bin = root.appendingPathComponent("rotation/Trash", isDirectory: true)
+        try files.createDirectory(at: bin, withIntermediateDirectories: true)
+        let rotation = AppInstaller(destination: rotationDestination, validateSignature: { _ in }, isRunning: { _ in false },
+                                   recycleRecovery: { stage in try FileManager.default.moveItem(at: stage, to: bin.appendingPathComponent(stage.lastPathComponent)) })
+        func upgrade(_ n: Int) throws -> URL {
+            let next = try fixture("rotation/input-\(n)", "2.0", String(n))
+            return try rotation.install(from: next).backupURL!.deletingLastPathComponent()
+        }
+        func stillExists(_ url: URL) -> Bool { files.fileExists(atPath: url.path) }
+        let interrupted = try upgrade(2)
+        try files.removeItem(at: interrupted.appendingPathComponent("completed"))
+        let damaged = try upgrade(3)
+        try Data("changed".utf8).write(to: damaged.appendingPathComponent("previous.bundle/Contents/MacOS/FocusStudio"))
+        let unexpected = try upgrade(4)
+        try Data("keep".utf8).write(to: unexpected.appendingPathComponent("notes.txt"))
+        let previous = try upgrade(5)
+        let copiedReceipt = previous.deletingLastPathComponent().appendingPathComponent(".focusstudio-install-\(UUID().uuidString)")
+        try files.copyItem(at: previous, to: copiedReceipt)
+        let foreignLink = previous.deletingLastPathComponent().appendingPathComponent(".focusstudio-install-\(UUID().uuidString)")
+        try files.createSymbolicLink(at: foreignLink, withDestinationURL: previous)
+        let duplicate = try fixture("rotation/Applications", "1.2", "2", name: "Old user copy.app")
+        let duplicateOnly = try rotation.install(from: rotationDestination).backupURL!.deletingLastPathComponent()
+        expect(!stillExists(duplicate) && stillExists(previous), "Consolidation must keep the last canonical rollback")
+        let currentBackup = try upgrade(6)
+        expect(stillExists(currentBackup) && !stillExists(previous) && !stillExists(duplicateOnly))
+        for archived in [previous, duplicateOnly] {
+            expect(stillExists(bin.appendingPathComponent(archived.lastPathComponent)), "Older verified sets remain recoverable in Trash")
+        }
+        expect([interrupted, damaged, unexpected, copiedReceipt].allSatisfy(stillExists))
+        expect(try files.destinationOfSymbolicLink(atPath: foreignLink.path) == previous.path)
+        let failedRotation = AppInstaller(destination: rotationDestination, validateSignature: { _ in }, isRunning: { _ in false },
+                                          verifyAfterReplacement: { _ in throw AppInstallationError(key: "Injected rollback") },
+                                          recycleRecovery: { _ in preconditionFailure("Never recycle during a failed installation") })
+        let failedSource = try fixture("rotation/input-7", "2.0", "7")
+        rejects { _ = try failedRotation.install(from: failedSource) }
+        expect(try rotation.inspect(rotationDestination).release.build == "6" && stillExists(currentBackup))
+        let leaveOnFailure = AppInstaller(destination: rotationDestination, validateSignature: { _ in }, isRunning: { _ in false },
+                                          recycleRecovery: { _ in throw AppInstallationError(key: "Trash unavailable") })
+        expect(try leaveOnFailure.install(from: failedSource).didInstall && stillExists(currentBackup))
+
+        // A headless client can survive an update even after its original executable moves.
+        let helper = rotationDestination.appendingPathComponent("Contents/MacOS/focus-studio-mcp")
+        try files.copyItem(at: URL(fileURLWithPath: CommandLine.arguments[0]), to: helper)
+        let client = Process()
+        client.executableURL = helper
+        client.arguments = ["--hold-mcp-session"]
+        let input = Pipe()
+        client.standardInput = input
+        try client.run()
+        defer { try? input.fileHandleForWriting.close(); client.waitUntilExit() }
+        let activeRecovery = try upgrade(8)
+        _ = try upgrade(9)
+        expect(client.isRunning && stillExists(activeRecovery), "An active headless client must keep its recovery path")
+        try input.fileHandleForWriting.close()
+        client.waitUntilExit()
+        _ = try upgrade(10)
+        expect(!stillExists(activeRecovery) && stillExists(bin.appendingPathComponent(activeRecovery.lastPathComponent)),
+               "A later recovery rotation can recycle the old bundle after the client exits")
 
         // A newer or conflicting copy anywhere in the configured folders blocks
         // the entire operation, even if the canonical destination is absent.
@@ -292,7 +357,7 @@ enum InstallationTests {
         let canonicalSelfRepair = AppInstaller(destination: quarantineDestination, validateSignature: { _ in }, isRunning: { _ in true },
                                               prepareVerifiedCopy: { _, _ in preconditionFailure("The canonical source must never rewrite itself") })
         expect(try !canonicalSelfRepair.install(from: quarantineDestination, reinstallIdenticalCopy: true).didInstall)
-        print("InstallationTests: PASS (versions, conflicts, signature, staging, locking, renamed/per-user discovery, running-source handoff, busy/late launches, multi-copy rollback, project preservation; quarantine default, verified-copy preparation, symlink boundary, preparation failure/mutation, identical-build repair; isolated fixtures only)")
+        print("InstallationTests: PASS (versions, conflicts, signature, staging, locking, renamed/per-user discovery, running-source handoff, busy/late launches, multi-copy rollback, completed recovery rotation, project preservation; quarantine default, verified-copy preparation, symlink boundary, preparation failure/mutation, identical-build repair; isolated fixtures only)")
     }
 }
 
