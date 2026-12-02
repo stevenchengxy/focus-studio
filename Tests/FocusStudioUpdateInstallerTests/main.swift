@@ -4,6 +4,17 @@ import Foundation
 @main
 enum UpdateInstallerTests {
     @MainActor static func main() async throws {
+        if CommandLine.arguments.dropFirst().first == "--wait-for-parent" {
+            let parent = getppid()
+            let ready = FileHandle(fileDescriptor: Int32(CommandLine.arguments[2])!, closeOnDealloc: true)
+            try ready.write(contentsOf: Data([1]))
+            let exited = try await AppUpdateInstaller.waitForParentToExit(parent, timeout: .seconds(3))
+            // The fixture deliberately leaves the parent unreaped until this
+            // result is read. PID existence must not hold up an update.
+            guard exited, kill(parent, 0) == 0 else { exit(1) }
+            print("Parent exit detected while its PID is still present.")
+            return
+        }
         let files = FileManager.default
         let root = files.temporaryDirectory.appendingPathComponent("FocusStudioUpdateTests-\(UUID())", isDirectory: true)
         try files.createDirectory(at: root, withIntermediateDirectories: false)

@@ -858,7 +858,7 @@ final class StudioModel: ObservableObject {
                 if let error {
                     self.show(error)
                 } else {
-                    NSApp.terminate(nil)
+                    AppTermination.request()
                 }
             }
         }

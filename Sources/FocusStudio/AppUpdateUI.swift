@@ -103,7 +103,7 @@ private struct AppUpdateAction: View {
                             expectedVersion: release.version, expectedBuild: package.build)
                         return { try prepared.beginHandoff() }
                     }, flushEdits: { await AppServices.shared.model.flushProjectEdits() },
-                       restart: { NSApp.terminate(nil) })
+                       restart: AppTermination.request)
                 }
             }
             .buttonStyle(.borderedProminent)

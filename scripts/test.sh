@@ -16,6 +16,7 @@ zsh "$SCRIPT_DIR/test-toolbar-snapshots.sh" --skip-build
 zsh "$SCRIPT_DIR/test-installation.sh"
 zsh "$SCRIPT_DIR/test-installation-handoff.sh"
 bash "$SCRIPT_DIR/test-updates.sh"
+bash "$SCRIPT_DIR/test-update-restart.sh"
 zsh "$SCRIPT_DIR/test-update-installer.sh"
 zsh "$SCRIPT_DIR/test-codex-plan-runner.sh" --skip-build
 bash "$SCRIPT_DIR/test-codex-connection.sh" --skip-build

@@ -60,6 +60,18 @@ struct AppUpdateReplacement: Sendable {
 enum AppUpdateInstaller {
     static let helperName = "focus-studio-update"
 
+    /// The helper authenticates its direct parent before acknowledging the
+    /// handoff. macOS reparents the helper when that app exits, even if its
+    /// old PID still exists as a zombie or is later reused.
+    static func waitForParentToExit(_ pid: pid_t, timeout: Duration = .seconds(90)) async throws -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while getppid() == pid {
+            guard ContinuousClock.now < deadline else { return false }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        return true
+    }
+
     /// A mounted DMG or renamed backup may have the same bundle identifier.
     /// Ask Launch Services for this installation and verify that exact process.
     @MainActor static func openInstalledApp(at target: URL) async throws {
