@@ -19,6 +19,7 @@ final class AppUpdateService: ObservableObject {
     private var operationID: UUID?
     private var downloadTask: Task<Void, Never>?
     private var package: AppUpdatePackage?
+    private var pendingHandoff: Handoff?
 
     var isUpdating: Bool { phase != .idle && phase != .ready }
     @Published private(set) var status: Status = .idle
@@ -202,9 +203,10 @@ final class AppUpdateService: ObservableObject {
                 operationError = busyMessage
                 return
             }
-            try beginHandoff()
+            // AppKit can still refuse Quit. Start the helper only when the
+            // delegate accepts termination, before it shuts down local services.
+            pendingHandoff = beginHandoff
             phase = .restarting
-            self.package = nil
             restart()
         } catch {
             guard operationID == id else { return }
@@ -213,11 +215,34 @@ final class AppUpdateService: ObservableObject {
         }
     }
 
+    /// Called once Quit passes the application's normal busy checks.
+    func approveRestart() -> Bool {
+        guard let handoff = pendingHandoff else { return true }
+        pendingHandoff = nil
+        do {
+            try handoff()
+            package = nil
+            return true
+        } catch {
+            phase = .ready
+            operationError = error.localizedDescription
+            return false
+        }
+    }
+
+    func restartWasRefused() {
+        guard pendingHandoff != nil else { return }
+        pendingHandoff = nil
+        phase = .ready
+        operationError = "Return to the library and finish active tasks to install the update."
+    }
+
     func resetTransfer() {
         operationID = nil
         downloadTask?.cancel()
         downloadTask = nil
         package = nil
+        pendingHandoff = nil
         operationError = nil
         phase = .idle
     }

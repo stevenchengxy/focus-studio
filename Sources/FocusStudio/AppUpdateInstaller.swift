@@ -15,7 +15,7 @@ struct AppUpdateReplacement: Sendable {
         destination.deletingLastPathComponent().appendingPathComponent(".focusstudio-update-\(directoryID.uuidString)", isDirectory: true)
     }
 
-    func replace(installer: AppInstaller, launch: (URL) throws -> Void) throws {
+    @MainActor func replace(installer: AppInstaller, launch: (URL) async throws -> Void) async throws {
         let target = installer.destination
         let directory = directory(for: target)
         let candidate = directory.appendingPathComponent("Focus Studio.app")
@@ -43,7 +43,7 @@ struct AppUpdateReplacement: Sendable {
             guard try installer.inspect(target).fingerprint == newFingerprint else {
                 throw AppInstallationError(key: "The installed app failed verification.")
             }
-            try launch(target)
+            try await launch(target)
         } catch {
             guard !installer.isRunning(target) else {
                 // The newly opened app is using this bundle. Preserve its
@@ -59,6 +59,24 @@ struct AppUpdateReplacement: Sendable {
 
 enum AppUpdateInstaller {
     static let helperName = "focus-studio-update"
+
+    /// A mounted DMG or renamed backup may have the same bundle identifier.
+    /// Ask Launch Services for this installation and verify that exact process.
+    @MainActor static func openInstalledApp(at target: URL) async throws {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.allowsRunningApplicationSubstitution = false
+        let app = try await NSWorkspace.shared.openApplication(at: target, configuration: configuration)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+        guard app.bundleURL?.resolvingSymlinksInPath().path == target.resolvingSymlinksInPath().path else {
+            throw AppInstallationError(key: "The updated app could not finish opening.")
+        }
+        while !app.isTerminated && !app.isFinishedLaunching && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        guard app.isFinishedLaunching, !app.isTerminated else {
+            throw AppInstallationError(key: "The updated app could not finish opening.")
+        }
+    }
 
     /// Called only after authenticating the release manifest's signature and the
     /// complete DMG's digest. The caller owns the downloaded DMG throughout.

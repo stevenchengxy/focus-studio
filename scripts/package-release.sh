@@ -62,11 +62,12 @@ cleanup() {
 trap cleanup EXIT
 PACKAGE_NAME="Focus-Studio-$VERSION-universal-$RELEASE_KIND"
 PAYLOAD="$PACKAGE_STAGE/Focus Studio"
-mkdir -p "$PAYLOAD"
+NOTES="$PAYLOAD/Installation Notes"
+mkdir -p "$NOTES"
 ditto "$APP_DIR" "$PAYLOAD/Focus Studio.app"
-cp "$PROJECT_DIR/docs/INSTALL.md" "$PAYLOAD/INSTALL.md"
-cp "$PROJECT_DIR/docs/INSTALL-FIRST.txt" "$PAYLOAD/INSTALL-FIRST.txt"
-cp "$APP_DIR/Contents/Resources/ThirdPartyNotices.txt" "$PAYLOAD/ThirdPartyNotices.txt"
+cp "$PROJECT_DIR/docs/INSTALL.md" "$NOTES/INSTALL.md"
+cp "$PROJECT_DIR/docs/INSTALL-FIRST.txt" "$NOTES/INSTALL-FIRST.txt"
+cp "$APP_DIR/Contents/Resources/ThirdPartyNotices.txt" "$NOTES/ThirdPartyNotices.txt"
 ln -s /Applications "$PAYLOAD/Applications"
 
 if [[ -n "$NOTARY_PROFILE" ]]; then
@@ -78,7 +79,7 @@ if [[ -n "$NOTARY_PROFILE" ]]; then
     spctl --assess --type execute --verbose=2 "$PAYLOAD/Focus Studio.app"
 fi
 
-STATUS_FILE="$PAYLOAD/Release-Status.plist"
+STATUS_FILE="$NOTES/Release-Status.plist"
 plutil -create xml1 "$STATUS_FILE"
 plutil -insert Version -string "$VERSION" "$STATUS_FILE"
 plutil -insert Architectures -string 'arm64 x86_64' "$STATUS_FILE"
@@ -122,5 +123,5 @@ done
 echo "Release created: $PROJECT_DIR/dist/releases/$PACKAGE_NAME.dmg"
 echo "Release created: $PROJECT_DIR/dist/releases/$PACKAGE_NAME.zip"
 if [[ "$RELEASE_KIND" == "local" ]]; then
-    echo "This local release is not Apple-notarized. See INSTALL.md for first-launch instructions."
+    echo "This local release is not Apple-notarized. See Installation Notes/INSTALL.md for first-launch instructions."
 fi

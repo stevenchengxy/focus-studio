@@ -1648,3 +1648,10 @@
 "Morning Grove" = "薄雾松林";
 "Show all backgrounds" = "查看全部背景";
 "Show fewer backgrounds" = "收起背景";
+"Install Focus Studio" = "安装 Focus Studio";
+"Update Focus Studio" = "更新 Focus Studio";
+"Close Focus Studio when you finish your work. Setup will continue automatically." = "完成当前工作后退出 Focus Studio，安装将自动继续。";
+"Open Focus Studio" = "打开 Focus Studio";
+"Focus Studio is ready." = "Focus Studio 已就绪。";
+"Application details" = "应用详情";
+"Opening Focus Studio…" = "正在打开 Focus Studio…";

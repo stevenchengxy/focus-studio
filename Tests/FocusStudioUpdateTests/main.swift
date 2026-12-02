@@ -188,13 +188,29 @@ struct FocusStudioUpdateTests {
         await driver.waitForStart(4)
         let good = try driver.finish(index: 3)
         await fourth.value
+        await test.install(isBusyNow: { false }, prepare: refuseHandoff, flushEdits: {}, restart: {
+            test.restartWasRefused()
+        })
+        check(test.phase == .ready && FileManager.default.fileExists(atPath: good.path),
+              "a refused Quit leaves the verified transfer ready, without starting a helper")
+        await test.install(isBusyNow: { false }, prepare: { _, _ in
+            return { throw AppUpdateError.network }
+        }, flushEdits: {}, restart: {
+            check(!test.approveRestart(), "helper failure cancels Quit")
+        })
+        check(test.phase == .ready && test.operationError != nil && FileManager.default.fileExists(atPath: good.path),
+              "failed handoff preserves the download and permits another install")
         var sequence: [String] = []
         await test.install(isBusyNow: { false }, prepare: { pack, release in
             check(pack.file == good && pack.build == "71" && release.version == "1.14.3", "prepared expected version, build and file")
             sequence.append("prepare")
             return { sequence.append("handoff") }
-        }, flushEdits: { sequence.append("save") }, restart: { sequence.append("restart") })
-        check(sequence == ["prepare", "save", "handoff", "restart"] && test.phase == .restarting, "save and hand off before terminating")
+        }, flushEdits: { sequence.append("save") }, restart: {
+            sequence.append("quit")
+            check(test.approveRestart() && test.approveRestart(), "a repeated Quit starts just one helper")
+        })
+        check(sequence == ["prepare", "save", "quit", "handoff"] && test.phase == .restarting,
+              "save and await approval to quit before starting the helper")
         check(!FileManager.default.fileExists(atPath: good.path), "image cleaned after handoff")
     }
 }

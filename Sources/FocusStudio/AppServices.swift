@@ -119,11 +119,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// ``terminationGrace`` later, so a cancelled export removes its partial
     /// files from the client's folder instead of leaving them behind.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if terminationReplyPending { return .terminateLater }
         // Do not leave a half-finished rename transaction or stale lock when
         // Cmd-Q arrives while the installation worker is still active.
-        guard !AppInstallationCoordinator.shared.isWorking,
-              AppUpdateService.shared.phase != .installing else { return .terminateCancel }
+        let updates = AppUpdateService.shared
+        let installation = AppInstallationCoordinator.shared
+        let waitingToInstall = installation.waitingForOtherCopies
+        if waitingToInstall { installation.cancelWait() }
+        guard (!installation.isWorking || waitingToInstall),
+              updates.phase != .installing else {
+            updates.restartWasRefused()
+            return .terminateCancel
+        }
         let services = AppServices.shared
+        if updates.phase == .restarting, services.model.isInstallationBusy {
+            updates.restartWasRefused()
+            return .terminateCancel
+        }
         // A normal Quit request from an updater must never discard a live
         // recording or interrupt the editor's export. Older releases did not
         // have this guard, so setup also tells users to finish work first.
@@ -132,8 +144,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             services.model.errorMessage = L10n.tr("Finish recording or exporting before quitting Focus Studio.")
             services.model.isShowingError = true
             MainWindowPresenter.shared.present(activate: true)
+            updates.restartWasRefused()
             return .terminateCancel
         }
+        guard updates.approveRestart() else { return .terminateCancel }
         let pending = services.controlServer.stop() + services.bridge.jobs.cancelRunning()
         terminationReplyPending = true
         // Main-actor tasks keep running while AppKit waits for the reply.

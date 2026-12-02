@@ -443,7 +443,11 @@ public enum CursorFollow {
             .sorted { $0.start < $1.start }
         guard strength > 0, start.isFinite, end.isFinite, end > start, !cursor.isEmpty, !cues.isEmpty else { return [] }
 
-        let cuts = discontinuities.filter { $0.isFinite && $0 >= 0 }.sorted()
+        let cuts = Set(discontinuities.filter { $0.isFinite && (start...end).contains($0) }).sorted()
+        // A cut is a step, not a pan over the surrounding 60 Hz interval.
+        // Represent both sides so preview seeks and off-grid output frames
+        // cannot interpolate the previous shot's framing into the next shot.
+        let cutEdges = cuts.flatMap { $0 > start ? [$0.nextDown, $0] : [$0] }
         // Exact shot edges plus the original 60 Hz grid, including for cuts
         // between ticks. A fractional cut must not re-time every later frame.
         let firstInteriorFrame = Int((start * sampleRate + 1e-9).rounded(.down)) + 1
@@ -460,16 +464,20 @@ public enum CursorFollow {
         var startPointer: CGPoint?
         var movedDuringTransition = false
         var followSince: Double?
-        var nextCut = 0, nextCue = 0
+        var nextCut = 0, nextCue = 0, nextEdge = 0
         var active: [ZoomSegment] = []
         var result: [Sample] = []
-        result.reserveCapacity(count)
+        result.reserveCapacity(count + cutEdges.count)
         var previousTime = start
-        for index in 0..<count {
-            let time: Double
-            if index == 0 { time = start }
-            else if index == count - 1 { time = end }
-            else { time = Double(firstInteriorFrame + index - 1) / sampleRate }
+        var frame = 0
+        while frame < count {
+            let gridTime: Double
+            if frame == 0 { gridTime = start }
+            else if frame == count - 1 { gridTime = end }
+            else { gridTime = Double(firstInteriorFrame + frame - 1) / sampleRate }
+            let time = nextEdge < cutEdges.count ? min(gridTime, cutEdges[nextEdge]) : gridTime
+            if time == gridTime { frame += 1 }
+            while nextEdge < cutEdges.count, cutEdges[nextEdge] <= time { nextEdge += 1 }
             let dt = time - previousTime
             previousTime = time
             while nextCue < cues.count, cues[nextCue].start <= time {

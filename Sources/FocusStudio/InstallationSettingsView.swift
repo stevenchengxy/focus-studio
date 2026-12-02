@@ -14,10 +14,14 @@ final class AppInstallationCoordinator: ObservableObject {
     @Published var errorMessage: String?
     @Published private(set) var statusMessage: String?
     @Published private(set) var backupPath: String?
+    @Published private(set) var waitingForOtherCopies = false
+    @Published private(set) var showsCompletion = false
+    private var waitTask: Task<Void, Error>?
+    private var mustRepairIdenticalCopy = false
     private var refreshGeneration: UInt64 = 0
     private var preparation: Task<Void, Never>?
 
-    var isCanonical: Bool { Bundle.main.bundleURL.standardizedFileURL.path == AppInstaller.canonicalURL.path }
+    var isCanonical: Bool { AppInstallationLaunchPolicy.isInstalled(Bundle.main.bundleURL, at: AppInstaller.canonicalURL) }
     var hasNewerInstalledCopy: Bool {
         guard let current else { return false }
         return discovered.contains { $0.release > current.release }
@@ -32,11 +36,11 @@ final class AppInstallationCoordinator: ObservableObject {
     }
     var primaryActionTitle: String {
         if isCanonical { return "Continue with this copy" }
-        if let installed, let current, installed.release >= current.release { return "Open installed copy" }
+        if let current, AppInstallationLaunchPolicy.canReuse(source: current, installed: installed, copies: discovered), !mustRepairIdenticalCopy { return "Open Focus Studio" }
         return discovered.isEmpty ? "Install and open" : "Update and open"
     }
     var canPerformPrimaryAction: Bool {
-        isCanonical || installed != nil || canInstallCurrent || hasNewerInstalledCopy
+        !hasConflictingBuild && (isCanonical || installed != nil || canInstallCurrent || hasNewerInstalledCopy)
     }
 
     nonisolated private static func installer() -> AppInstaller {
@@ -58,60 +62,101 @@ final class AppInstallationCoordinator: ObservableObject {
     }
 
     private var handoff: AppInstallationHandoff {
-        AppInstallationHandoff(currentProcessID: ProcessInfo.processInfo.processIdentifier, runningInstances: {
-            Self.runningCopies().map { app in
-                AppInstallationHandoff.Instance(processID: app.processIdentifier, url: app.bundleURL,
-                    requestTermination: { app.terminate() }, hasTerminated: { app.isTerminated })
-            }
-        })
+        AppInstallationHandoff(currentProcessID: ProcessInfo.processInfo.processIdentifier,
+                               runningProcessIDs: { Self.runningCopies().map(\.processIdentifier) })
     }
 
     func prepareForLaunch() async {
         if let preparation { await preparation.value; return }
         let task = Task { @MainActor in
-            // `swift run` and standalone regression executables aren't app bundles.
-            guard Bundle.main.bundleURL.pathExtension == "app" else {
-                launchState = .ready
+            let source = Bundle.main.bundleURL
+            guard source.pathExtension == "app" else { launchState = .ready; return }
+            let environment = ProcessInfo.processInfo.environment
+            let sender = environment["FOCUS_STUDIO_INSTALL_HANDOFF_PID"].flatMap(Int32.init)
+            if isCanonical {
+                let currentProcess = NSRunningApplication.current
+                let running = Self.runningCopies()
+                let installedCopies = running.filter { app in
+                    app.bundleURL.map { AppInstallationLaunchPolicy.isInstalled($0, at: AppInstaller.canonicalURL) } == true
+                }
+                let ownerPID = AppInstallationLaunchPolicy.installedOwner(
+                    (installedCopies + [currentProcess]).map { ($0.processIdentifier, $0.launchDate) }
+                )
+                if ownerPID != currentProcess.processIdentifier,
+                   let owner = installedCopies.first(where: { $0.processIdentifier == ownerPID }) {
+                    owner.activate(options: [.activateAllWindows])
+                    NSApp.terminate(nil)
+                    return
+                }
+                // A handed-off installer owns no workspace or control server.
+                // The installed app can show its library immediately. Idle
+                // bundles on disk are dealt with by install, not at each launch.
+                let peers = running.filter {
+                    guard $0.processIdentifier != currentProcess.processIdentifier else { return false }
+                    let isSource = $0.processIdentifier == sender && $0.bundleURL.map {
+                        !AppInstallationLaunchPolicy.isInstalled($0, at: AppInstaller.canonicalURL)
+                    } == true
+                    return !isSource
+                }
+                if peers.isEmpty {
+                    showsCompletion = environment["FOCUS_STUDIO_DID_INSTALL"] == "1"
+                    launchState = .ready
+                    if let sender, environment["FOCUS_STUDIO_FINISH_INSTALL_CLEANUP"] == "1" {
+                        Task { await finishCleanup(after: sender) }
+                    }
+                    return
+                }
+            } else if sender != nil {
+                // Launch Services returned a translocated target. Its caller
+                // will display the error; never send it back into setup again.
+                NSApp.terminate(nil)
                 return
             }
             await refresh()
-            // The old process exits only AFTER Launch Services returns this
-            // new one. Wait for that specific process, then inspect all peers.
-            let installerPID = ProcessInfo.processInfo.environment["FOCUS_STUDIO_INSTALL_HANDOFF_PID"].flatMap(Int32.init)
-            let isHandoff = isCanonical && installerPID != nil
-                && installerPID != ProcessInfo.processInfo.processIdentifier
-            if isHandoff, let installer = Self.runningCopies().first(where: { $0.processIdentifier == installerPID }) {
-                let clock = ContinuousClock()
-                let deadline = clock.now.advanced(by: .seconds(10))
-                while !installer.isTerminated && clock.now < deadline {
-                    try? await Task.sleep(for: .milliseconds(100))
-                }
-            }
-            let others = Self.runningCopies().filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
-            if isHandoff && others.isEmpty {
-                // The source may itself have lived in ~/Applications. Only now,
-                // after its process exited, can that last duplicate be archived.
-                isWorking = true
+            if !isCanonical, errorMessage == nil, let current,
+               AppInstallationLaunchPolicy.canReuse(source: current, installed: installed, copies: discovered) {
                 do {
-                    let target = AppInstaller.canonicalURL
-                    let result = try await Task.detached { try Self.installer().install(from: target) }.value
-                    backupPath = result.backupURL?.deletingLastPathComponent().path
-                    isWorking = false
-                    await refresh()
-                } catch {
-                    isWorking = false
-                    report(error)
-                    launchState = .needsSetup
+                    try await openCanonicalApplication()
+                    NSApp.terminate(nil)
                     return
+                } catch {
+                    // If an identical preexisting target was translocated, the
+                    // primary action can repair the verified copy explicitly.
+                    mustRepairIdenticalCopy = installed?.fingerprint == current.fingerprint
+                    report(error)
                 }
             }
-            launchState = AppInstallationLaunchPolicy.requiresSetup(bundleURL: Bundle.main.bundleURL,
-                destination: AppInstaller.canonicalURL, otherInstanceCount: others.count)
-                || !discovered.isEmpty ? .needsSetup : .ready
+            launchState = .needsSetup
+            resumeInstalledWorkspaceIfPossible()
         }
         preparation = task
         await task.value
     }
+
+    func resumeInstalledWorkspaceIfPossible() {
+        if launchState == .needsSetup, isCanonical, !isWorking, !handoff.hasPeers {
+            launchState = .ready
+        }
+    }
+
+    private func finishCleanup(after sender: Int32) async {
+        // When installation moved a legacy copy from ~/Applications, its
+        // source can be archived only after its process exits. This work must
+        // never bring the installation screen back over the user's library.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while Self.runningCopies().contains(where: { $0.processIdentifier == sender }) {
+            guard ContinuousClock.now < deadline else { return }
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+        do {
+            let result = try await Task.detached { try Self.installer().install(from: AppInstaller.canonicalURL) }.value
+            if let backup = result.backupURL { backupPath = backup.deletingLastPathComponent().path }
+        } catch { report(error) }
+    }
+
+    func dismissCompletion() { showsCompletion = false }
+
+    func cancelWait() { waitTask?.cancel() }
 
     func refresh() async {
         guard !isWorking else { return }
@@ -147,12 +192,9 @@ final class AppInstallationCoordinator: ObservableObject {
         isWorking = true
         refreshGeneration &+= 1
         errorMessage = nil
-        statusMessage = "Closing other copies…"
+        statusMessage = "Checking installed versions…"
         defer { isWorking = false }
-        var stoppedServer = false
         do {
-            // Re-read everything on click: an install can change while the
-            // welcome screen is open. Never choose a stale bundle/version.
             let sourceURL = Bundle.main.bundleURL
             let inventory = try await Task.detached { () -> (InstalledApp, [InstalledApp]) in
                 let installer = Self.installer()
@@ -160,33 +202,36 @@ final class AppInstallationCoordinator: ObservableObject {
             }.value
             current = inventory.0
             discovered = inventory.1
-            installed = isCanonical ? current : discovered.first { $0.url.standardizedFileURL.path == AppInstaller.canonicalURL.path }
+            installed = isCanonical ? current : discovered.first { AppInstallationLaunchPolicy.isInstalled($0.url, at: AppInstaller.canonicalURL) }
+            if !isCanonical, !mustRepairIdenticalCopy,
+               AppInstallationLaunchPolicy.canReuse(source: inventory.0, installed: installed, copies: inventory.1) {
+                statusMessage = "Opening installed copy…"
+                try await openCanonicalApplication()
+                isWorking = false
+                NSApp.terminate(nil)
+                return
+            }
             let newest = ([inventory.0] + inventory.1).max { $0.release < $1.release }!
-            let canReuseCanonical = installed.map { $0.release >= newest.release } ?? false
             if isCanonical && newest.release > inventory.0.release {
                 throw AppInstallationError(key: "Open the newer Focus Studio copy to complete this update.", detail: newest.url.path)
             }
-            // Start a fresh target process so it can finish cleanup after this
-            // source exits, including a source installed under a legacy name.
-            try await handoff.quitOtherCopies()
-            guard !isBusyNow() else { throw busyError }
-            // Even when the destination already has this build, archive older
-            // installations elsewhere. The installer leaves a matching, running
-            // canonical app in place and only retires the stopped duplicates.
-            statusMessage = "Installing…"
-            let identicalInstalledCopy = installed?.fingerprint == inventory.0.fingerprint
-            let installSource: URL
-            if newest.release == inventory.0.release && (!canReuseCanonical || identicalInstalledCopy) {
-                installSource = sourceURL
-            } else {
-                installSource = canReuseCanonical ? AppInstaller.canonicalURL : newest.url
+            guard !hasConflictingBuild else {
+                throw AppInstallationError(key: "This version and build are already installed with different contents. Use a newer build to update.")
             }
-            // A previous same-build copy may still carry download quarantine.
-            // Re-stage this verified running source so that case is repairable.
-            let repairIdenticalCopy = !isCanonical && identicalInstalledCopy && installSource == sourceURL
+            if handoff.hasPeers {
+                waitingForOtherCopies = true
+                let task = Task { try await handoff.waitForOtherCopiesToClose() }
+                waitTask = task
+                defer { waitingForOtherCopies = false; waitTask = nil }
+                try await task.value
+            }
+            guard !isBusyNow() else { throw busyError }
+            statusMessage = "Installing…"
+            let repair = mustRepairIdenticalCopy && installed?.fingerprint == inventory.0.fingerprint
+            let installSource = inventory.0.release == newest.release ? sourceURL : newest.url
             let result = try await Task.detached {
                 try Self.installer().install(from: installSource, preservingRunningSource: sourceURL,
-                                             reinstallIdenticalCopy: repairIdenticalCopy)
+                                             reinstallIdenticalCopy: repair)
             }.value
             installed = result.app
             backupPath = result.backupURL?.deletingLastPathComponent().path
@@ -196,46 +241,41 @@ final class AppInstallationCoordinator: ObservableObject {
                 return
             }
             guard !isBusyNow() else { throw busyError }
-            // Release the shared socket BEFORE opening the installed process.
-            // A failed launch restores service in an already-running session.
-            if launchState == .ready {
-                let pending = AppServices.shared.controlServer.stop()
-                stoppedServer = true
-                for task in pending { await task.value }
-            }
             statusMessage = "Opening installed copy…"
-            await AppServices.shared.model.flushProjectEdits()
-            guard !isBusyNow() else { throw busyError }
-            try await openCanonicalApplication()
+            let sourceIsInApplications = Self.installer().searchDirectories.contains {
+                AppInstallationLaunchPolicy.isInstalled(sourceURL.deletingLastPathComponent(), at: $0)
+            }
+            try await openCanonicalApplication(didInstall: result.didInstall, cleanupSource: sourceIsInApplications)
             isWorking = false
             NSApp.terminate(nil)
+        } catch is CancellationError {
+            statusMessage = nil
         } catch {
-            if stoppedServer { AppServices.shared.controlServer.start() }
             statusMessage = nil
             report(error)
         }
     }
 
-    private func openCanonicalApplication() async throws {
+    private func openCanonicalApplication(didInstall: Bool = false, cleanupSource: Bool = false) async throws {
         let target = AppInstaller.canonicalURL
-        _ = try await Task.detached { try Self.installer().inspect(target) }.value
-        if let app = Self.runningCopies().first(where: { $0.bundleURL?.standardizedFileURL.path == target.path }) {
-            guard app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
-            app.activate(options: [.activateAllWindows])
-            return
-        }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
-        configuration.createsNewApplicationInstance = true
-        configuration.environment = ["FOCUS_STUDIO_INSTALL_HANDOFF_PID": String(ProcessInfo.processInfo.processIdentifier)]
+        configuration.addsToRecentItems = false
+        // Reuse a running instance at this specific path. Substitution would
+        // send the open back to the DMG; forcing a new instance restarts an editor.
+        configuration.createsNewApplicationInstance = false
+        configuration.allowsRunningApplicationSubstitution = false
+        configuration.environment = ["FOCUS_STUDIO_INSTALL_HANDOFF_PID": String(ProcessInfo.processInfo.processIdentifier),
+                                     "FOCUS_STUDIO_DID_INSTALL": didInstall ? "1" : "0",
+                                     "FOCUS_STUDIO_FINISH_INSTALL_CLEANUP": cleanupSource ? "1" : "0"]
         let app = try await NSWorkspace.shared.openApplication(at: target, configuration: configuration)
-        guard !app.isTerminated, app.bundleURL?.standardizedFileURL.path == target.path else {
+        guard !app.isTerminated, let url = app.bundleURL, AppInstallationLaunchPolicy.isInstalled(url, at: target) else {
             throw AppInstallationError(key: "The installed app did not open from Applications. Quit all copies, move the app to another folder and back to Applications using Finder, then open it again.")
         }
     }
 
     func showInstalledInFinder() {
-        NSWorkspace.shared.activateFileViewerSelecting([discovered.max { $0.release < $1.release }?.url ?? AppInstaller.canonicalURL])
+        NSWorkspace.shared.activateFileViewerSelecting([installed?.url ?? discovered.max { $0.release < $1.release }?.url ?? AppInstaller.canonicalURL])
     }
 
     private var busyError: AppInstallationError {
@@ -255,58 +295,58 @@ struct InstallationStartupView: View {
     let isBusyNow: @MainActor () -> Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            Image(systemName: "shippingbox.fill").font(.system(size: 42)).foregroundStyle(.orange)
-            Text("Set up Focus Studio").font(.largeTitle.bold())
+        VStack(alignment: .leading, spacing: 18) {
             if installation.launchState == .checking {
-                ProgressView("Checking installed versions…")
+                ProgressView("Opening Focus Studio…")
+                    .frame(maxWidth: .infinity)
             } else {
-                Text("Install Focus Studio in Applications so recordings, permissions, and updates use the same copy.")
+                HStack(spacing: 12) {
+                    Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 42, height: 42)
+                    Text(LocalizedStringKey(installation.isCanonical ? "Open Focus Studio" :
+                         installation.discovered.isEmpty ? "Install Focus Studio" : "Update Focus Studio"))
+                        .font(.title2.bold())
+                }
                 if let current = installation.current {
-                    LabeledContent("This copy", value: current.release.version)
+                    LabeledContent("Version", value: current.release.version)
                 }
-                if !installation.discovered.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Detected installations").font(.headline)
-                        ForEach(installation.discovered, id: \.url) { copy in
-                            HStack {
-                                Text(copy.url.lastPathComponent)
-                                Spacer()
-                                Text(copy.release.version).monospacedDigit()
-                            }
-                            Text(verbatim: copy.url.path).font(.caption).foregroundStyle(.secondary)
-                        }
+                if installation.waitingForOtherCopies {
+                    Text("Close Focus Studio when you finish your work. Setup will continue automatically.")
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Spacer()
+                        Button("Cancel") { installation.cancelWait() }
                     }
-                }
-                if installation.hasNewerInstalledCopy {
-                    Text("You opened an older copy. A newer version is already installed.").foregroundStyle(.orange)
-                }
-                Text("Save your work and finish recording in other copies first. Setup will ask them to quit, keep a backup of replaced apps, and open the installed version. Your projects and credentials stay unchanged.")
-                    .font(.callout).foregroundStyle(.secondary)
-                if installation.isWorking {
+                } else if installation.isWorking {
                     ProgressView(LocalizedStringKey(installation.statusMessage ?? "Installing…"))
-                }
-                if let error = installation.errorMessage {
-                    Text(verbatim: error).foregroundStyle(.red).textSelection(.enabled)
-                    Button("Show installed app in Finder") { installation.showInstalledInFinder() }
-                }
-                HStack {
-                    Button("Quit", role: .cancel) { NSApp.terminate(nil) }.disabled(installation.isWorking)
-                    Spacer()
-                    Button(LocalizedStringKey(installation.primaryActionTitle)) {
-                        Task { await installation.performPrimaryAction(isBusyNow: isBusyNow) }
+                } else {
+                    if let error = installation.errorMessage {
+                        Text(verbatim: error).foregroundStyle(.red).textSelection(.enabled)
+                        Button("Show installed app in Finder") { installation.showInstalledInFinder() }
+                    } else if installation.hasConflictingBuild {
+                        Text("This version and build are already installed with different contents. Use a newer build to update.")
+                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(installation.isWorking || !installation.canPerformPrimaryAction)
-                    .accessibilityIdentifier("installation.startup.install")
+                    HStack {
+                        Button("Quit", role: .cancel) { NSApp.terminate(nil) }
+                        Spacer()
+                        Button(LocalizedStringKey(installation.primaryActionTitle)) {
+                            Task { await installation.performPrimaryAction(isBusyNow: isBusyNow) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!installation.canPerformPrimaryAction)
+                        .accessibilityIdentifier("installation.startup.install")
+                    }
                 }
             }
         }
-        .padding(40)
-        .frame(maxWidth: 640)
+        .padding(28)
+        .frame(maxWidth: 440)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(StudioTheme.canvas)
         .task { await installation.prepareForLaunch() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
+            installation.resumeInstalledWorkspaceIfPossible()
+        }
     }
 }
 
@@ -318,50 +358,23 @@ struct InstallationSettingsView: View {
     let isBusyNow: @MainActor () -> Bool
     @ObservedObject private var installation = AppInstallationCoordinator.shared
     @ObservedObject private var localization = AppLocalization.shared
-    @State private var confirmsInstall = false
 
     var body: some View {
         Form {
             AppUpdateSettingsSection(isBusy: isBusy || installation.isWorking,
                                      isBusyNow: { isBusyNow() || installation.isWorking })
-            Section("This copy") {
-                LabeledContent("Version", value: installation.current.map { "\($0.release.version) (\($0.release.build))" } ?? "—")
+            Section("Application details") {
+                if let current = installation.current {
+                    LabeledContent("Version", value: "\(current.release.version) (\(current.release.build))")
+                }
                 Text(verbatim: Bundle.main.bundleURL.path).font(.caption).textSelection(.enabled)
-            }
-            Section("Installed copy") {
-                LabeledContent("Version", value: installation.installed.map { "\($0.release.version) (\($0.release.build))" } ?? L10n.tr("Not installed"))
-                Text(verbatim: AppInstaller.canonicalURL.path).font(.caption).textSelection(.enabled)
-                if installation.hasNewerInstalledCopy {
-                    Label("You opened an older copy. A newer version is already installed.", systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                } else if installation.hasConflictingBuild {
-                    Text("This version and build are already installed with different contents. Use a newer build to update.")
-                        .foregroundStyle(.orange)
-                } else if installation.isCanonical {
-                    Label("You are using the installed copy.", systemImage: "checkmark.circle")
-                } else {
-                    Text("Install one canonical copy in Applications to avoid opening an older download or build.")
-                }
-                HStack {
-                    Button(LocalizedStringKey(installation.primaryActionTitle)) { confirmsInstall = true }
-                        .disabled(!installation.canPerformPrimaryAction || installation.isCanonical || installation.isWorking || isBusy)
-                        .accessibilityIdentifier("installation.install")
-                    Button("Refresh") { Task { await installation.refresh() } }
-                        .disabled(installation.isWorking)
-                }
-                if installation.isWorking { ProgressView("Installing…") }
-                if isBusy { Text("Finish recording, exporting, and assistant tasks before managing installation.").foregroundStyle(.secondary) }
-                if let status = installation.statusMessage { Text(LocalizedStringKey(status)).foregroundStyle(.green) }
-                if let error = installation.errorMessage { Text(verbatim: error).foregroundStyle(.red).textSelection(.enabled) }
+                Button("Show installed app in Finder") { installation.showInstalledInFinder() }
                 if let backup = installation.backupPath {
-                    Text("Previous app recovery folder").font(.caption)
-                    Text(verbatim: backup).font(.caption).textSelection(.enabled)
+                    LabeledContent("Previous app recovery folder") { Text(verbatim: backup).textSelection(.enabled) }
                 }
-            }
-            Section("Installation and permissions") {
-                Text("Older installations in Applications are backed up and replaced. Projects and credentials stay in your user Library.")
-                Text("Local builds are not Apple-notarized. Moving or rebuilding an ad-hoc signed app may require granting macOS permissions again.")
-                Text("After installation, this copy closes and the installed version opens. Replace any old Dock shortcut with the app in Applications.")
+                if let error = installation.errorMessage {
+                    Text(verbatim: error).foregroundStyle(.red).textSelection(.enabled)
+                }
             }
         }
         .formStyle(.grouped)
@@ -370,53 +383,23 @@ struct InstallationSettingsView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task { await installation.refresh() }
         }
-        .alert("Install Focus Studio in Applications?", isPresented: $confirmsInstall) {
-            Button("Cancel", role: .cancel) {}
-            Button(LocalizedStringKey(installation.primaryActionTitle)) { Task { await installation.performPrimaryAction(isBusyNow: isBusyNow) } }
-        } message: {
-            Text("Save your work and finish recording in other copies first. Setup will ask them to quit, keep a backup of replaced apps, and open the installed version. Your projects and credentials stay unchanged.")
-        }
     }
 }
 
 struct InstallationNoticeView: View {
-    let isBusy: Bool
-    /// Read again when a button is clicked (see InstallationSettingsView).
-    let isBusyNow: @MainActor () -> Bool
     @ObservedObject private var installation = AppInstallationCoordinator.shared
-    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
-        Group {
-            if !installation.isCanonical && installation.current != nil {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 12) {
-                        Image(systemName: installation.hasNewerInstalledCopy ? "exclamationmark.triangle.fill" : "shippingbox")
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(LocalizedStringKey(installation.hasNewerInstalledCopy ? "You opened an older copy. A newer version is already installed." : "This app is running outside Applications."))
-                            Text(verbatim: Bundle.main.bundleURL.path).font(.caption).lineLimit(1).truncationMode(.middle)
-                        }
-                        Spacer()
-                        if installation.hasNewerInstalledCopy {
-                            Button("Open installed copy") { Task { await installation.performPrimaryAction(isBusyNow: isBusyNow) } }
-                                .disabled(isBusy || installation.isWorking)
-                        }
-                        Button("Installation settings") {
-                            AppSettingsNavigation.shared.selection = .installation
-                            openSettings()
-                        }
-                        .disabled(isBusy || installation.isWorking)
-                    }
-                    if let error = installation.errorMessage { Text(verbatim: error).foregroundStyle(.red).textSelection(.enabled) }
+        if installation.showsCompletion {
+            Label("Focus Studio is ready.", systemImage: "checkmark.circle.fill")
+                .font(.callout)
+                .frame(maxWidth: .infinity)
+                .padding(8)
+                .background(StudioTheme.panel)
+                .task {
+                    do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                    installation.dismissCompletion()
                 }
-                .font(.system(size: 12))
-                .padding(10)
-                .background(.orange.opacity(0.12))
-            }
-        }
-        .task { await installation.refresh() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            Task { await installation.refresh() }
         }
     }
 }
