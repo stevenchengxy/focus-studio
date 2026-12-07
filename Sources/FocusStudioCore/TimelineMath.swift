@@ -18,7 +18,9 @@ public enum TimelineMath {
         from clicks: [ClickEvent],
         duration: Double,
         settings: ProjectSettings,
-        typingActivity: [TypingActivity] = []
+        typingActivity: [TypingActivity] = [],
+        discontinuities: [Double] = [],
+        separateClicks: Set<UUID> = []
     ) -> [ZoomSegment] {
         guard settings.autoZoomEnabled, duration.isFinite, duration > 0 else { return [] }
         let crop = settings.sourceCropInsets ?? SourceCropInsets()
@@ -39,6 +41,7 @@ public enum TimelineMath {
         let sorted = clicks
             .filter { $0.time.isFinite && $0.x.isFinite && $0.y.isFinite && $0.time >= 0 && $0.time <= duration && crop.croppedPoint(x: $0.x, y: $0.y) != nil }
             .sorted { $0.time < $1.time }
+        let cuts = discontinuities.filter { $0.isFinite && $0 > 0 && $0 < duration }.sorted()
         let idleDelay = settings.resolvedTypingZoom.idleDelay
         let activity = (settings.resolvedTypingZoom.enabled ? typingActivity : [])
             .filter { $0.time.isFinite && $0.x.isFinite && $0.y.isFinite && $0.time >= 0 && $0.time <= duration && crop.croppedPoint(x: $0.x, y: $0.y) != nil }
@@ -50,11 +53,16 @@ public enum TimelineMath {
         }
         var bursts: [Burst] = []
         var clickIndex = 0
+        var nextCut = 0
         for event in activity {
             // A toolbar/other-field click is a new focus intent. If typing then
             // returns to the original field, it needs a NEW cue after that click,
             // not an extension of an older cue hidden behind the newer click.
             var interrupted = false
+            while nextCut < cuts.count, cuts[nextCut] <= event.time {
+                interrupted = true
+                nextCut += 1
+            }
             while clickIndex < sorted.count, sorted[clickIndex].time <= event.time {
                 let click = sorted[clickIndex]
                 if let burst = bursts.last, click.time > burst.lastTime,
@@ -102,56 +110,59 @@ public enum TimelineMath {
             $0.element.time == $1.element.time ? $0.offset < $1.offset : $0.element.time < $1.element.time
         }.map(\.element)
         var result: [ZoomSegment] = []
-        var previousIntentTime = -Double.infinity
-        for intent in ordered {
-            let start = max(0, intent.time - leadIn)
+        nextCut = 0
+        for var intent in ordered {
+            while nextCut < cuts.count, cuts[nextCut] <= intent.time { nextCut += 1 }
+            let shotStart = nextCut == 0 ? 0 : cuts[nextCut - 1]
+            let start = max(shotStart, intent.time - leadIn)
+            if nextCut < cuts.count { intent.end = min(cuts[nextCut], intent.end) }
             guard intent.end > start else { continue }
             let isTyping = !intent.typing.isEmpty
-            if var previous = result.last,
-               start < previous.end,
-               distance(previous.targetX, previous.targetY, intent.x, intent.y) <= (isTyping ? 0.12 : (previous.automaticSource?.typingActivity?.isEmpty == false ? 0.08 : 0.04)),
-               isTyping || intent.time - previousIntentTime < 0.32
-                    || (previous.automaticSource?.typingActivity?.isEmpty == false && intent.time <= previous.end - easeOut) {
-                previous.end = max(previous.end, intent.end)
-                let sourceClicks = previous.automaticSource?.clickIDs ?? []
-                let sourceTyping = previous.automaticSource?.typingActivity ?? []
-                previous.automaticSource?.clickIDs = sourceClicks + intent.clickIDs.filter { !sourceClicks.contains($0) }
-                let recordedTyping = Set(sourceTyping)
-                previous.automaticSource?.typingActivity = sourceTyping + intent.typing.filter { !recordedTyping.contains($0) }
-                previous.automaticSource?.originalEnd = previous.end
-                result[result.count - 1] = previous
-            } else {
-                if var previous = result.last {
-                    let overlaps = start < previous.end
-                    let nearby = distance(previous.targetX, previous.targetY, intent.x, intent.y) <= zoomChainMaximumDistance
-                    let bridgesGap = !isTyping && nearby && shouldChain(previous: previous, nextStart: start, nextX: intent.x, nextY: intent.y, settings: settings)
-                    let committedHandoff = overlaps && (isTyping || (nearby && settings.resolvedZoomChainGap > 0))
-                    let handoffEnd = min(intent.end, start + easeIn + easeOut)
-                    if committedHandoff || bridgesGap {
-                        previous.end = handoffEnd
-                    } else if overlaps {
-                        previous.end = min(previous.end, handoffEnd)
+            if let index = result.indices.last, result[index].start >= shotStart {
+                let last = result[index].automaticSource?.focusPoints?.last
+                let separation = distance(last?.x ?? result[index].targetX, last?.y ?? result[index].targetY, intent.x, intent.y)
+                let gap = start - result[index].end
+                let nearby = separation <= zoomChainMaximumDistance
+                let bridge = nearby && settings.resolvedZoomChainGap > 0 && gap <= settings.resolvedZoomChainGap
+                let wasTyping = result[index].automaticSource?.typingActivity?.isEmpty == false
+                let sameField = gap < 0 && (isTyping ? separation <= 0.12 :
+                    wasTyping && separation <= 0.08 && intent.time <= result[index].end - easeOut)
+                let clickRun = !isTyping && !wasTyping && (gap < 0 || bridge)
+                    && separateClicks.isDisjoint(with: intent.clickIDs)
+                if clickRun || sameField {
+                    // Keep a single lens envelope. Repeated clicks extend the hold,
+                    // but only a change of control contributes a new pan target.
+                    if clickRun && separation > 0.04 {
+                        let point = ZoomFocusPoint(offset: start - result[index].start, x: intent.x, y: intent.y)
+                        result[index].automaticSource?.appendFocus(point)
                     }
-                    // A superseded automatic focus cannot reappear after the
-                    // newer cue leaves. This changes generated cues only; manual
-                    // intervals remain untouched by regeneration below.
-                    previous.automaticSource?.originalEnd = previous.end
-                    result[result.count - 1] = previous
+                    result[index].automaticSource?.clickIDs?.append(contentsOf: intent.clickIDs)
+                    result[index].automaticSource?.typingActivity?.append(contentsOf: intent.typing)
+                    let end = max(result[index].end, intent.end)
+                    result[index].end = end
+                    result[index].automaticSource?.originalEnd = end
+                    continue
                 }
-                var segment = ZoomSegment(
-                    start: start, end: intent.end,
-                    targetX: intent.x, targetY: intent.y, scale: scale,
-                    automaticSource: ZoomAutomaticSource(
-                        start: start, targetX: intent.x, targetY: intent.y, eventTime: intent.time,
-                        clickIDs: intent.clickIDs, typingActivity: intent.typing, originalEnd: intent.end
-                    )
-                )
-                if !isTyping, intent.end - start < easeIn + hold + easeOut {
-                    segment = ZoomTiming.paced(segment, easeIn: easeIn, hold: hold, easeOut: easeOut, endLimit: intent.end)
+                // Typing and explicitly styled cues retain independent timing.
+                if gap < 0 || (!isTyping && bridge) {
+                    let handoff = min(intent.end, start + easeIn + easeOut)
+                    let end = isTyping || bridge ? handoff : min(result[index].end, handoff)
+                    result[index].end = end
+                    result[index].automaticSource?.originalEnd = end
                 }
-                result.append(segment)
             }
-            previousIntentTime = intent.time
+            var segment = ZoomSegment(
+                start: start, end: intent.end,
+                targetX: intent.x, targetY: intent.y, scale: scale,
+                automaticSource: ZoomAutomaticSource(
+                    start: start, targetX: intent.x, targetY: intent.y, eventTime: intent.time,
+                    clickIDs: intent.clickIDs, typingActivity: intent.typing, originalEnd: intent.end
+                )
+            )
+            if !isTyping, intent.end + 1e-9 < start + easeIn + hold + easeOut {
+                segment = ZoomTiming.paced(segment, easeIn: easeIn, hold: hold, easeOut: easeOut, endLimit: intent.end)
+            }
+            result.append(segment)
         }
         return result
     }
@@ -163,19 +174,6 @@ public enum TimelineMath {
     /// of that is added per normalized unit of distance between the regions.
     public static let handoffPanExtension = 0.25
     public static let handoffPanSecondsPerUnit = 0.6
-
-    static func shouldChain(
-        previous: ZoomSegment,
-        nextStart: Double,
-        nextX: Double,
-        nextY: Double,
-        settings: ProjectSettings
-    ) -> Bool {
-        let gap = settings.resolvedZoomChainGap
-        guard gap > 0, nextStart >= previous.end else { return false }
-        guard nextStart - previous.end <= gap else { return false }
-        return hypot(nextX - previous.targetX, nextY - previous.targetY) <= zoomChainMaximumDistance
-    }
 
     /// Global auto-zoom controls rebuild metadata-derived cues while preserving
     /// every explicitly authored manual block (including its ID and timing).
@@ -198,17 +196,34 @@ public enum TimelineMath {
         // Remove taken-over metadata BEFORE grouping it. Filtering only the
         // resulting first anchor lets split bursts (or merged nearby clicks)
         // reappear under a manually shortened/moved block.
-        let remainingClicks = project.resolvedClickEvents.filter {
+        let trace = project.interactionTrace?.resolved(duration: project.duration)
+        let remainingClicks = (trace?.clickEvents ?? project.clickEvents).filter {
             !authoredClicks.contains($0.id) && !isLegacyMember(time: $0.time, x: $0.x, y: $0.y)
         }
         let remainingTyping = project.resolvedTypingActivity.filter {
             !authoredTyping.contains($0) && !isLegacyMember(time: $0.time, x: $0.x, y: $0.y)
         }
+        // Legacy blocks can carry different user choices even inside one burst.
+        // Keep both boundaries of a customized run when rebuilding automatic cues.
+        var separateClicks = Set<UUID>()
+        var previousStyled = false
+        for cue in previousAutomatic.sorted(by: { $0.start < $1.start }) {
+            let styled = !cue.isEnabled || cue.isInstant || cue.zoomFollowSpeed != nil
+                || cue.motionPreset != .classic || cue.scale != project.settings.zoomScale
+                || abs((cue.zoomEaseIn ?? project.settings.zoomEaseIn) - project.settings.zoomEaseIn) > 1e-9
+                || abs((cue.zoomEaseOut ?? project.settings.zoomEaseOut) - project.settings.zoomEaseOut) > 1e-9
+            if styled || previousStyled, let first = cue.automaticSource?.clickIDs?.first {
+                separateClicks.insert(first)
+            }
+            previousStyled = styled
+        }
         let automatic = generateZoomSegments(
             from: remainingClicks,
             duration: project.duration,
             settings: project.settings,
-            typingActivity: remainingTyping
+            typingActivity: remainingTyping,
+            discontinuities: (project.editCutTimes ?? []) + (trace?.discontinuityTimes ?? []),
+            separateClicks: separateClicks
         ).filter { generated in
             !manual.contains { authored in
                 guard let source = authored.automaticSource,
@@ -335,6 +350,10 @@ public enum TimelineMath {
         if let hold { project.settings.zoomHold = max(0, hold) }
         if let easeOut { project.settings.zoomEaseOut = max(0, easeOut) }
         let typing = project.settings.resolvedTypingZoom.enabled ? project.resolvedTypingActivity : []
+        var clickTimes: [UUID: Double] = [:]
+        if hold != nil {
+            for click in project.resolvedClickEvents { clickTimes[click.id] = click.time }
+        }
         for index in project.zoomSegments.indices {
             let segment = original[index]
             let timing = ZoomTiming.resolve(segment, settings: oldSettings)
@@ -365,10 +384,16 @@ public enum TimelineMath {
                     timingSource.end = segment.start + max(0, incoming) + timing.hold + max(0, outgoing)
                 }
             }
+            // The project hold starts after the last action in a grouped shot.
+            var span = segment.automaticSource?.focusPoints?.last?.offset ?? 0
+            if let ids = segment.automaticSource?.clickIDs, ids.count > 1,
+               let last = ids.last, let time = clickTimes[last] {
+                span = max(span, time - oldSettings.zoomLeadIn - segment.start)
+            }
             project.zoomSegments[index] = ZoomTiming.retimed(
                 timingSource,
                 easeIn: easeIn,
-                hold: isTyping ? nil : hold,
+                hold: isTyping ? nil : hold.map { span + max(0, $0) },
                 easeOut: easeOut,
                 settings: oldSettings,
                 endLimit: zoomTimingLimit(for: segment, in: project)
@@ -399,6 +424,43 @@ public enum TimelineMath {
             let end = project.zoomSegments[index].end
             project.zoomSegments[index].automaticSource?.originalEnd = end
         }
+        mergeRetimedClicks(in: &project)
+    }
+
+    /// Timing edits can join previously separate shots. Combine only existing
+    /// click blocks, so deleted actions and manually edited intervals stay put.
+    private static func mergeRetimedClicks(in project: inout RecordingProject) {
+        func isClick(_ cue: ZoomSegment) -> Bool {
+            cue.kind == .automatic && cue.isEnabled && !cue.isInstant
+                && cue.automaticSource?.clickIDs?.isEmpty == false
+                && cue.automaticSource?.typingActivity?.isEmpty != false
+        }
+        let cuts = (project.editCutTimes ?? []) + (project.interactionTrace?.resolved(duration: project.duration).discontinuityTimes ?? [])
+        var merged: [ZoomSegment] = []
+        for cue in project.zoomSegments {
+            guard let i = merged.indices.last, isClick(cue), isClick(merged[i]),
+                  cue.start >= merged[i].start, cue.start < merged[i].end,
+                  cue.scale == merged[i].scale, cue.motionPreset == merged[i].motionPreset,
+                  cue.zoomFollowSpeed == merged[i].zoomFollowSpeed,
+                  !cuts.contains(where: { $0 > merged[i].start && $0 <= cue.start }) else {
+                merged.append(cue)
+                continue
+            }
+            let offset = cue.start - merged[i].start
+            let last = merged[i].automaticSource?.focusPoints?.last
+            if hypot(cue.targetX - (last?.x ?? merged[i].targetX), cue.targetY - (last?.y ?? merged[i].targetY)) > 0.04 {
+                merged[i].automaticSource?.appendFocus(.init(offset: offset, x: cue.targetX, y: cue.targetY))
+            }
+            for var point in cue.automaticSource?.focusPoints ?? [] {
+                point.offset += offset
+                merged[i].automaticSource?.appendFocus(point)
+            }
+            merged[i].automaticSource?.clickIDs?.append(contentsOf: cue.automaticSource?.clickIDs ?? [])
+            merged[i].end = cue.end
+            merged[i].zoomEaseOut = cue.zoomEaseOut
+            merged[i].automaticSource?.originalEnd = cue.end
+        }
+        project.zoomSegments = merged
     }
 
     public static func applyRelaxedZoomPacing(in project: inout RecordingProject) {
@@ -618,5 +680,12 @@ public enum TimelineMath {
 public extension Comparable {
     func clamped(to range: ClosedRange<Self>) -> Self {
         min(max(self, range.lowerBound), range.upperBound)
+    }
+}
+
+private extension ZoomAutomaticSource {
+    mutating func appendFocus(_ point: ZoomFocusPoint) {
+        if focusPoints == nil { focusPoints = [] }
+        focusPoints?.append(point)
     }
 }

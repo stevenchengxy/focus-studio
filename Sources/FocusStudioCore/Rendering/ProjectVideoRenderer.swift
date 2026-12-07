@@ -936,6 +936,34 @@ public enum ProjectRenderError: LocalizedError, Equatable {
     }
 }
 
+extension SourceCropInsets {
+    /// Only the render copy uses crop coordinates. If the initial click is
+    /// outside the frame, wait for the first visible click before zooming.
+    public func croppedZoomSegment(_ segment: ZoomSegment) -> ZoomSegment? {
+        var cropped = segment
+        var anchor = croppedPoint(x: segment.targetX, y: segment.targetY)
+        if !segment.isInstant, let points = segment.automaticSource?.focusPoints {
+            var delay = 0.0
+            var visible: [ZoomFocusPoint] = []
+            for point in points where point.offset >= 0 && point.offset < segment.end - segment.start {
+                guard let position = croppedPoint(x: point.x, y: point.y) else { continue }
+                if anchor == nil {
+                    anchor = position
+                    delay = point.offset
+                    cropped.start += delay
+                } else {
+                    visible.append(.init(offset: point.offset - delay, x: position.x, y: position.y))
+                }
+            }
+            cropped.automaticSource?.focusPoints = visible.isEmpty ? nil : visible
+        }
+        guard let anchor else { return nil }
+        cropped.targetX = anchor.x
+        cropped.targetY = anchor.y
+        return cropped
+    }
+}
+
 private final class ProjectFrameRenderer: @unchecked Sendable {
     private let project: RecordingProject
     private let geometry: RenderGeometry
@@ -1037,16 +1065,7 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
                     && $0.scale.isFinite
                     && $0.end >= $0.start
             }
-            .compactMap { segment -> ZoomSegment? in
-                guard let point = sourceCropInsets.croppedPoint(
-                    x: segment.targetX,
-                    y: segment.targetY
-                ) else { return nil }
-                var cropped = segment
-                cropped.targetX = point.x
-                cropped.targetY = point.y
-                return cropped
-            }
+            .compactMap { sourceCropInsets.croppedZoomSegment($0) }
             .sorted { $0.start < $1.start }
         let cutTimes = project.editCutTimes ?? []
         let cameraCuts = project.interactionTrace?.source == .execution ? cutTimes + interactions.discontinuityTimes : cutTimes

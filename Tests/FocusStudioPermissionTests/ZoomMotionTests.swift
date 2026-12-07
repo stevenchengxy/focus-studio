@@ -6,7 +6,7 @@ import Foundation
 /// eased pans and click chaining. Everything here is pure timing math shared
 /// by preview and export, so a failure would be visible in both.
 func zoomMotionFailures() -> [String] {
-    var failures: [String] = []
+    var failures = zoomFocusPointEditFailures()
     func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
         if !condition() { failures.append(message) }
     }
@@ -265,10 +265,10 @@ func zoomMotionFailures() -> [String] {
         ClickEvent(time: 2.9, x: 0.5, y: 0.5, button: .left),
     ]
     let chained = TimelineMath.generateZoomSegments(from: clicks, duration: 10, settings: chainSettings)
-    expect(chained.count == 2, "chained clicks keep separate cues")
-    if chained.count == 2 {
-        expect(abs(chained[0].end - (2.8 + 0.42 + 0.52)) < 1e-9,
-               "a nearby click extends the previous cue through its own transition (end \(chained[0].end))")
+    expect(chained.count == 1, "nearby clicks within the chain gap should share a timeline block")
+    if chained.count == 1 {
+        expect(abs(chained[0].end - (2.8 + 0.42 + 0.9 + 0.52)) < 1e-9,
+               "the last action gets the configured hold before the single exit")
         expect(abs((chained[0].automaticSource?.originalEnd ?? -1) - chained[0].end) < 1e-9,
                "chaining records the extended end for regeneration")
         let handoff = TimelineMath.zoomState(at: 2.8, segments: chained, settings: chainSettings)
@@ -298,12 +298,47 @@ func zoomMotionFailures() -> [String] {
         ClickEvent(time: 1.2, x: 0.8, y: 0.5, button: .left),
     ]
     let rapid = TimelineMath.generateZoomSegments(from: rapidClicks, duration: 8, settings: settings)
-    expect(rapid.count == 2, "rapid clicks at distinct targets must not be collapsed into the future target")
+    expect(rapid.count == 1 && rapid.first?.automaticSource?.focusPoints?.first?.x == 0.8,
+           "a distant second click should add a pan inside the zoom")
+    expect(TimelineMath.zoomState(at: 2.1, segments: rapid, settings: settings).centerX > 0.68,
+           "the camera reaches the second target even when no pointer samples exist")
     expect(rapid.first?.targetX == 0.2, "the first click's target must not be retroactively rewritten")
     expect(TimelineMath.zoomState(at: 1.05, segments: rapid, settings: settings).centerX < 0.5,
            "before the second lead-in, camera movement must still point toward the first click")
     expect(Set(rapid.flatMap { $0.automaticSource?.clickIDs ?? [] }) == Set(rapidClicks.map(\.id)),
-           "rapid-click splitting must retain exact source-event ownership")
+           "rapid-click grouping must retain exact source-event ownership")
+
+    let run = (0..<12).map { index in
+        ClickEvent(time: 1 + 0.2 * Double(index), x: index < 6 ? 0.3 : 0.65, y: 0.5, button: .left)
+    }
+    var grouped = RecordingProject(title: "Click run", sourceVideoPath: "synthetic.mp4", duration: 12,
+        sourceWidth: 960, sourceHeight: 540, clickEvents: run, settings: chainSettings)
+    TimelineMath.regenerateAutomaticZoomSegments(in: &grouped)
+    expect(grouped.zoomSegments.count == 1 && grouped.zoomSegments.first?.automaticSource?.focusPoints?.count == 1,
+           "repeated hits on each of two controls require just one pan")
+    TimelineMath.setAutomaticZoomTiming(in: &grouped, hold: 1.2)
+    let retimed = grouped
+    TimelineMath.setAutomaticZoomTiming(in: &grouped, hold: 1.2)
+    let expectedEnd = 3.1 + chainSettings.zoomEaseIn + 1.2 + chainSettings.zoomEaseOut
+    let actualEnd = grouped.zoomSegments.first?.end ?? 0
+    expect(grouped == retimed && abs(actualEnd - expectedEnd) < 1e-8,
+           "retiming a run preserves the last repeated click and is idempotent")
+    let cutRun = TimelineMath.generateZoomSegments(from: run, duration: 12, settings: chainSettings, discontinuities: [2.15])
+    expect(cutRun.count == 2 && cutRun[0].end == 2.15 && cutRun[1].start == 2.15,
+           "an edit inside the lead-in splits the run at the cut")
+    var legacyRun = grouped
+    legacyRun.zoomSegments = run.flatMap {
+        TimelineMath.generateZoomSegments(from: [$0], duration: 12, settings: chainSettings)
+    }
+    var styledRun = legacyRun
+    styledRun.zoomSegments[6].zoomFollowSpeed = 0.25
+    TimelineMath.regenerateAutomaticZoomSegments(in: &styledRun)
+    expect(styledRun.zoomSegments.count == 3 && styledRun.zoomSegments[1].zoomFollowSpeed == 0.25
+           && styledRun.zoomSegments[1].automaticSource?.clickIDs == [run[6].id],
+           "a legacy speed override stays local when nearby clicks regroup")
+    TimelineMath.applyRelaxedZoomPacing(in: &legacyRun)
+    expect(legacyRun.zoomSegments.count == 1 && legacyRun.zoomSegments.first?.automaticSource?.clickIDs == run.map(\.id),
+           "explicit pacing can consolidate saved automatic blocks without regenerating removed clicks")
 
     let jitterClicks = [
         ClickEvent(time: 1, x: 0.4, y: 0.5, button: .left),

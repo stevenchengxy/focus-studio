@@ -154,7 +154,7 @@ public struct CreateDemoCutTool: AIAssistantTool {
 
 public struct UpdateZoomTool: AIAssistantTool {
     public let name = "update_zoom"
-    public let summary = "Adjust one zoom by stable zoom_id. Follow speed can be overridden or restored to the project speed while keeping the cue automatic. Timing, target, scale, preset, easing or enabled changes mark it manual."
+    public let summary = "Adjust one zoom by stable zoom_id. Follow speed can be overridden or restored to the project speed while keeping the cue automatic. Timing, target, scale, preset, easing or enabled changes mark it manual. Setting x or y replaces the internal pan path with one focus point."
     public init() {}
     public var parametersSchema: [String: Any] {
         ["type": "object", "required": ["zoom_id"], "properties": [
@@ -221,6 +221,8 @@ public struct UpdateZoomTool: AIAssistantTool {
                 }
                 segment.kind = .manual
                 segment.automaticSource?.retainedZoomEntrance = nil
+                ZoomTiming.adjustFocusPath(&segment, from: current.zoomSegments[index],
+                                           explicitTarget: edits["x"] != nil || edits["y"] != nil)
             }
             current.zoomSegments[index] = segment
             let number = AIToolSupport.orderedZooms(current).first { $0.segment.id == id }?.index ?? 1

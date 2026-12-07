@@ -7,6 +7,26 @@ public struct DemoKeepRange: Codable, Hashable, Sendable {
     public init(start: Double, end: Double) { self.start = start; self.end = end }
 }
 
+extension ZoomSegment {
+    /// A cut can land between clicks in a single camera move. Carry the focus
+    /// already reached at the cut, then play only pivots inside this excerpt.
+    mutating func remapFocusPoints(from original: ZoomSegment, sourceStart: Double, sourceEnd: Double) {
+        guard let points = original.automaticSource?.focusPoints, !points.isEmpty else { return }
+        let lower = sourceStart - original.start, upper = sourceEnd - original.start
+        var retained: [ZoomFocusPoint] = []
+        for point in points where point.offset >= 0 && point.offset < upper - 1e-9
+                && point.x.isFinite && point.y.isFinite {
+            if lower > 0 && point.offset <= lower + 1e-9 {
+                targetX = point.x
+                targetY = point.y
+            } else {
+                retained.append(.init(offset: point.offset - lower, x: point.x, y: point.y))
+            }
+        }
+        automaticSource?.focusPoints = retained.isEmpty ? nil : retained
+    }
+}
+
 public enum DemoEditError: LocalizedError {
     case invalidRanges
     case invalidMedia(String)
@@ -164,6 +184,7 @@ public struct DemoTimelineEdit: Sendable {
                         eventTime: source.eventTime.flatMap(mappedTime), clickIDs: source.clickIDs == nil ? nil : clicks,
                         typingActivity: typing, originalEnd: source.originalEnd.flatMap(mappedTime) ?? piece.end)
                 }
+                copy.remapFocusPoints(from: segment, sourceStart: piece.sourceStart, sourceEnd: piece.sourceEnd)
                 copy.freezeCamera(from: segment, settings: original.settings)
                 return copy
             }
@@ -204,12 +225,23 @@ public struct DemoTimelineEdit: Sendable {
         return result
     }
 
-    private func pieces(start: Double, end: Double) -> [DemoKeepRange] {
-        var result: [DemoKeepRange] = []
+    private struct Piece {
+        let sourceStart: Double
+        let sourceEnd: Double
+        let start: Double
+        let end: Double
+        var duration: Double { end - start }
+    }
+
+    private func pieces(start: Double, end: Double) -> [Piece] {
+        var result: [Piece] = []
         var offset = 0.0
         for range in ranges {
             let lower = max(start, range.start), upper = min(end, range.end)
-            if upper > lower { result.append(.init(start: offset + lower - range.start, end: offset + upper - range.start)) }
+            if upper > lower {
+                result.append(Piece(sourceStart: lower, sourceEnd: upper,
+                                    start: offset + lower - range.start, end: offset + upper - range.start))
+            }
             offset += range.duration
         }
         return result

@@ -326,10 +326,12 @@ public enum CursorFollow {
 
     public static let sampleRate = 60.0
     /// Distances from the viewport centre, as a fraction of its visible half-width/height.
-    public static let softZone = 0.52
+    public static let softZone = 0.24
     public static let hardZone = 0.76
+    /// Additional room left inside the trigger once a pan has settled.
+    private static let framingSlack = 0.12
     /// Spring time constant when settling onto a stationary target.
-    public static let response = 0.052
+    public static let response = 0.048
 
     /// Decide where to frame independently on each axis. A confirmed pan leaves
     /// space between the resting pointer and the next trigger. A reversal within
@@ -342,8 +344,26 @@ public enum CursorFollow {
         private var lastAdvance = 0.0
         private var pendingDirection = 0.0
         private var pendingSince = 0.0
+        private var advancingSince: Double?
         private var previousPointer: Double?
         private var catchingJump = false
+
+        var isFraming: Bool { position != 0 || target != 0 }
+
+        // As an automatic focus catches up to the pointer, retire the same
+        // fraction of the earlier pan. Adding both motions overshoots; simply
+        // releasing the pan first would pull the picture backwards. Use the
+        // reachable destination so a pointer near a source edge works too.
+        mutating func rebase(by delta: Double, pointer: Double, bounds: ClosedRange<Double>, travel: Double) {
+            guard delta != 0 else { return }
+            let remaining = pointer.clamped(to: bounds) + delta
+            let span = max(abs(remaining), abs(position), abs(target), abs(delta))
+            let retained = 1 - abs(delta) / span
+            position *= retained
+            target *= retained
+            velocity *= retained
+            if let previousPointer { self.previousPointer = previousPointer - delta * travel }
+        }
 
         mutating func hold(at value: Double) {
             self = FramingAxis()
@@ -351,7 +371,7 @@ public enum CursorFollow {
             target = value
         }
 
-        mutating func track(_ pointer: Double, half: Double, margin: Double, limit: Double,
+        mutating func track(_ pointer: Double, half: Double, trigger: Double, limit: Double,
                             bounds: ClosedRange<Double>, time: Double, dt: Double, speed: Double) {
             target = target.clamped(to: bounds)
             // A sparse observation can jump more than 10% of the viewport in
@@ -364,25 +384,35 @@ public enum CursorFollow {
                 direction = 0
                 pendingDirection = 0
             }
+            let advance = pointer - (previousPointer ?? pointer)
             previousPointer = pointer
 
             // Measure intent against the planned composition, so the same
             // gesture makes one decision even at a slow user-selected pan speed.
             let distance = pointer - target
             let side = distance < 0 ? -1.0 : 1.0
-            if abs(distance) > half * (margin + 0.06) {
+            // A sustained outward stroke can establish intent on the way
+            // to the trigger. A reversal, pause or sparse jump must prove
+            // itself again rather than borrowing time from that approach.
+            if side * advance <= 0 || abs(advance) > half * 0.20 || abs(distance) < half * 0.08 {
+                advancingSince = nil
+            } else if advancingSince == nil {
+                advancingSince = time
+            }
+            if abs(distance) > half * trigger {
                 if pendingDirection != side {
                     pendingDirection = side
                     pendingSince = time
                 }
                 let confirmation = abs(distance) >= half * limit ? (catchingJump ? 0.06 : 0) : 0.12
-                if time - pendingSince >= confirmation {
+                if time - min(advancingSince ?? time, pendingSince) >= confirmation {
                     direction = side
                 }
             } else {
                 pendingDirection = 0
             }
             if direction != 0 {
+                let margin = trigger - CursorFollow.framingSlack
                 let proposal = (pointer - direction * half * margin).clamped(to: bounds)
                 if direction * (proposal - target) > 0 {
                     target = proposal
@@ -458,7 +488,7 @@ public enum CursorFollow {
         let firstInteriorFrame = Int((start * sampleRate + 1e-9).rounded(.down)) + 1
         let endFrame = Int((end * sampleRate - 1e-9).rounded(.up))
         let count = 2 + max(0, endFrame - firstInteriorFrame)
-        let margin = softZone + (1 - strength) * 0.24
+        let trigger = softZone + (1 - strength) * 0.08
         let limit = hardZone + (1 - strength) * 0.16
         // Below the default follow strength the user can deliberately keep
         // more of the authored framing. The default gets full travel at the
@@ -518,7 +548,14 @@ public enum CursorFollow {
                 // A stationary pointer must not steer an authored entrance or
                 // handoff. During an automatic move a traveling pointer can
                 // already be leaving the shot before the entrance is complete.
-                let followTransition = movedDuringTransition && !active.contains { $0.kind == .manual && $0.automaticEntrance == nil }
+                let automatic = !active.contains { $0.kind == .manual && $0.automaticEntrance == nil }
+                let handoff = automatic && zoom.progress >= 0.999 && previous.progress >= 0.999
+                    && (zoom.centerX != previous.centerX || zoom.centerY != previous.centerY)
+                let followTransition = automatic && (movedDuringTransition || (handoff && (x.isFraming || y.isFraming)))
+                if handoff, let pointer {
+                    x.rebase(by: zoom.centerX - previous.centerX, pointer: pointer.x - zoom.centerX, bounds: xBounds, travel: travel)
+                    y.rebase(by: zoom.centerY - previous.centerY, pointer: pointer.y - zoom.centerY, bounds: yBounds, travel: travel)
+                }
                 if transitioning && !followTransition {
                     followSince = nil
                     let release = zoom.scale < previous.scale
@@ -529,9 +566,12 @@ public enum CursorFollow {
                 } else if let pointer {
                     if followSince == nil { followSince = time }
                     let engage = TimelineMath.smootherStep((time - (followSince ?? time)) / 0.10)
-                    x.track((pointer.x - zoom.centerX) * travel, half: half, margin: margin, limit: limit,
+                    // A zoom entrance or automatic pan is already carrying the
+                    // scene. Only intervene near the visible edge until it settles.
+                    let panTrigger = transitioning ? limit - framingSlack : trigger
+                    x.track((pointer.x - zoom.centerX) * travel, half: half, trigger: panTrigger, limit: limit,
                             bounds: xBounds, time: time, dt: dt * engage, speed: followSpeed)
-                    y.track((pointer.y - zoom.centerY) * travel, half: half, margin: margin, limit: limit,
+                    y.track((pointer.y - zoom.centerY) * travel, half: half, trigger: panTrigger, limit: limit,
                             bounds: yBounds, time: time, dt: dt * engage, speed: followSpeed)
                 } else {
                     // A cropped-out pointer supplies no evidence for a pending pan.

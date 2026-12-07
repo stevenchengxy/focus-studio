@@ -39,6 +39,37 @@ public enum ZoomTimingEdit: Sendable {
 public enum ZoomTiming {
     public static let minimumDuration = 0.05
 
+    /// Moving carries the whole pan path. A left trim instead leaves each
+    /// remaining camera pivot at its captured time. Right trims are reversible:
+    /// the camera ignores offsets beyond the end until the user extends it.
+    public static func adjustFocusPath(_ segment: inout ZoomSegment, from original: ZoomSegment,
+                                       explicitTarget: Bool) {
+        if explicitTarget {
+            segment.automaticSource?.focusPoints = nil
+        } else if segment.start != original.start,
+                  abs((segment.end - original.end) - (segment.start - original.start)) > 1e-9 {
+            segment.remapFocusPoints(from: original, sourceStart: segment.start, sourceEnd: .infinity)
+        }
+    }
+
+    /// Copy the camera path without claiming the original recording's clicks.
+    public static func duplicate(_ source: ZoomSegment, projectDuration: Double) -> ZoomSegment? {
+        var copy = source
+        copy.id = UUID()
+        copy.kind = .manual
+        let length = source.end - source.start
+        copy.start = min(source.end, max(0, projectDuration - length))
+        copy.end = min(projectDuration, copy.start + length)
+        guard copy.end > copy.start else { return nil }
+        copy.automaticSource = nil
+        if let points = source.automaticSource?.focusPoints, !points.isEmpty {
+            copy.automaticSource = ZoomAutomaticSource(start: copy.start, targetX: copy.targetX,
+                targetY: copy.targetY, clickIDs: [], typingActivity: [], originalEnd: copy.end)
+            copy.automaticSource?.focusPoints = points
+        }
+        return copy
+    }
+
     public static func resolve(
         _ segment: ZoomSegment,
         settings: ProjectSettings
@@ -161,6 +192,9 @@ public enum ZoomTiming {
         }
         result.kind = .manual
         result.automaticSource?.retainedZoomEntrance = nil
+        if case .start = edit {
+            adjustFocusPath(&result, from: segment, explicitTarget: false)
+        }
         return result
     }
 

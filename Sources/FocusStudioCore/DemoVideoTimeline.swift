@@ -663,6 +663,7 @@ private func remapMetadata(_ original: RecordingProject, through spans: [TimeSpa
                     clickIDs: clickIDs, typingActivity: typing,
                     originalEnd: source.originalEnd.flatMap { span.maps($0) ? span.translated($0) : nil } ?? copy.end)
             }
+            copy.remapFocusPoints(from: zoom, sourceStart: lower, sourceEnd: upper)
             copy.freezeCamera(from: zoom, settings: original.settings)
             pieces.append(copy)
         }

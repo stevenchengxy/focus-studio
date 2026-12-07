@@ -34,7 +34,7 @@ enum CursorVisibilityValidation {
         // Compare pointer pixels with identical camera framing in every render.
         // Default cursor following can otherwise move the underlying footage.
         visible.settings.zoomFollowsCursor = 0
-        // Keep the synthetic pointer inside both test zooms; otherwise a
+        // Keep the synthetic pointer inside both click targets; otherwise a
         // roaming fixture can move it off screen and falsely fail visibility.
         visible.cursorSamples = [
             CursorSample(time: 0, x: 0.5, y: 0.5),
@@ -111,12 +111,19 @@ enum CursorVisibilityValidation {
         exported.requestedTimeToleranceBefore = .zero
         exported.requestedTimeToleranceAfter = .zero
         var exportDifference = 0.0
-        for seconds in [0.25, 0.85, 1.0, 1.7] {
-            let time = CMTime(seconds: seconds, preferredTimescale: 600)
+        // A composition can evaluate a fractional presentation time while an
+        // encoded movie only contains discrete frames. Check both neighbours.
+        let fps = Int32(hidden.settings.frameRate)
+        let frames = [0.25, 0.85, 1.0, 1.7].flatMap { seconds in
+            let index = seconds * Double(fps)
+            return Int64(floor(index))...Int64(ceil(index))
+        }
+        for index in frames {
+            let time = CMTime(value: index, timescale: fps)
             let preview = try await frame(hiddenGenerator, at: time)
             let encoded = try await frame(exported, at: time)
             let delta = difference(preview, encoded).mean
-            try check(delta < 3, "preview and exported hidden-cursor frame diverged at \(seconds)s")
+            try check(delta < 3, "preview and exported hidden-cursor frame diverged at frame \(index) (mean \(delta))")
             exportDifference = max(exportDifference, delta)
         }
         let largeURL = outputDirectory.appendingPathComponent("focus-studio-large-cursor.mp4")
