@@ -351,8 +351,7 @@ struct InstallationStartupView: View {
 }
 
 struct InstallationSettingsView: View {
-    /// Disables the buttons and shows the hint; as of the last render.
-    let isBusy: Bool
+    let blockReason: String?
     /// Read again when a button is clicked: an AI call or job can start or
     /// end without this view rendering again.
     let isBusyNow: @MainActor () -> Bool
@@ -361,7 +360,7 @@ struct InstallationSettingsView: View {
 
     var body: some View {
         Form {
-            AppUpdateSettingsSection(isBusy: isBusy || installation.isWorking,
+            AppUpdateSettingsSection(blockReason: installation.isWorking ? "Finish the current task before installing the update." : blockReason,
                                      isBusyNow: { isBusyNow() || installation.isWorking })
             Section("Application details") {
                 if let current = installation.current {

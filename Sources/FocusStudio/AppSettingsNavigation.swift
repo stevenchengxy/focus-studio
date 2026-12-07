@@ -73,7 +73,7 @@ struct StudioSettingsView: View {
                     .disabled(installation.isWorking)
                     .tabItem { Label("AI tools", systemImage: "point.3.connected.trianglepath.dotted") }
                     .tag(AppSettingsSection.aiTools)
-                InstallationSettingsView(isBusy: model.isInstallationBusy, isBusyNow: { model.isInstallationBusy })
+                InstallationSettingsView(blockReason: model.installationBlockReason, isBusyNow: { model.isInstallationBusy })
                     .tabItem { Label("Installation", systemImage: "shippingbox") }
                     .tag(AppSettingsSection.installation)
             }

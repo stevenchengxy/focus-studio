@@ -13,6 +13,12 @@ struct EditorVoiceoverSection: View {
     @State private var draft: VoiceoverClip?
     @State private var error: String?
     @State private var importing = false
+    @State private var draftID = UUID()
+
+    private var hasUnappliedChanges: Bool {
+        guard let draft, let saved = clips.first(where: { $0.id == draft.id }) else { return false }
+        return draft != saved
+    }
 
     private var clips: [VoiceoverClip] { project.settings.resolvedProductDemoAudio.voiceovers ?? [] }
 
@@ -24,7 +30,7 @@ struct EditorVoiceoverSection: View {
                 Button {
                     importing = true
                     let projectID = project.id
-                    Task {
+                    model.performEditorOperation {
                         defer { importing = false }
                         if var voice = await model.chooseVoiceover(for: project), project.id == projectID {
                             voice.timelineStart = min(max(0, insertionTime()), max(0, project.duration - 0.02))
@@ -110,6 +116,11 @@ struct EditorVoiceoverSection: View {
         .background(StudioTheme.panel)
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .onAppear { reload() }
+        .onChange(of: hasUnappliedChanges) { _, changed in
+            if changed { model.voiceoverUpdateWork.insert(draftID) }
+            else { model.voiceoverUpdateWork.remove(draftID) }
+        }
+        .onDisappear { model.voiceoverUpdateWork.remove(draftID) }
         .onChange(of: selectedID) { _, _ in reload() }
         .onChange(of: clips) { _, _ in reload() }
     }

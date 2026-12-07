@@ -23,6 +23,7 @@ struct AppRegression {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("FocusStudio-Navigation-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
+        try await updateFromOpenEditor(in: directory.appendingPathComponent("UpdateFixture"))
         let store = ProjectStore(projectsDirectory: directory)
         var inputAccess = false
         var monitoringAccess = true
@@ -157,5 +158,44 @@ struct AppRegression {
         try await MCPClientConnectorRegression.run()
         try await MCPEndToEndRegression.run()
         print("FocusStudioAppRegression: PASS (interaction preflight, 50 open/edit/back cycles, stale binding reads/writes, autosave, zoom timing edit/save/reload/regeneration, recording lifecycle (toolbar source kinds, area re-selection, busy/off-page guards), assistant control, recording sessions (countdown, duration, pause and resume, joined stop, per-recording options, the sound prompt), automation bridge, control server and approvals within the call's time, MCP client connector, MCP end to end through focus-studio-mcp)")
+    }
+
+    @MainActor
+    private static func updateFromOpenEditor(in directory: URL) async throws {
+        let store = ProjectStore(projectsDirectory: directory)
+        let model = StudioModel(store: store)
+        model.destination = .countdown
+        precondition(model.isInstallationBusy, "An update must not interrupt the countdown")
+        model.destination = .recording
+        precondition(model.isInstallationBusy, "An update must not interrupt capture")
+        var project = RecordingProject(title: "Before update", sourceVideoPath: "raw.mp4",
+                                       duration: 3, sourceWidth: 1280, sourceHeight: 720)
+        model.open(project)
+        precondition(!model.isInstallationBusy, "Opening an idle editor must not disable Install and restart")
+        model.editorUpdateWork.insert(UUID())
+        precondition(model.isInstallationBusy, "Wait for asynchronous editor work")
+        model.editorUpdateWork.removeAll()
+        model.voiceoverUpdateWork.insert(UUID())
+        precondition(model.isInstallationBusy, "Wait for the voiceover to be committed or discarded")
+        model.voiceoverUpdateWork.removeAll()
+
+        // A regular file in place of the temporary store forces a real write failure.
+        try FileManager.default.createDirectory(at: directory.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: directory)
+        project.title = "Last edit before restart"
+        precondition(model.updateActiveProject(project))
+        precondition(!model.isInstallationBusy && model.hasUnsavedProjectEdits,
+                     "The installer can wait for a queued save without blocking the button")
+        do {
+            try await model.flushProjectEditsForUpdate()
+            preconditionFailure("A failed save must prevent the restart handoff")
+        } catch {
+            precondition(model.hasUnsavedProjectEdits && model.activeProject?.title == project.title)
+        }
+        try FileManager.default.removeItem(at: directory)
+        try await model.flushProjectEditsForUpdate()
+        let saved = try await store.loadProjects()
+        precondition(!model.hasUnsavedProjectEdits && !model.isInstallationBusy && saved.first?.title == project.title,
+                     "Retrying the update must persist the last edit before allowing restart")
     }
 }

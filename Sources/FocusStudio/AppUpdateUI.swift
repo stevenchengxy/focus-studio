@@ -19,7 +19,7 @@ struct AppUpdateCommands: Commands {
 }
 
 struct AppUpdateSettingsSection: View {
-    let isBusy: Bool
+    let blockReason: String?
     let isBusyNow: @MainActor () -> Bool
     @ObservedObject private var updates = AppUpdateService.shared
     @ObservedObject private var localization = AppLocalization.shared
@@ -34,7 +34,14 @@ struct AppUpdateSettingsSection: View {
                 if updates.isChecking {
                     ProgressView().controlSize(.small)
                 } else {
-                    AppUpdateAction(updates: updates, isBusy: isBusy, isBusyNow: isBusyNow)
+                    if updates.phase == .ready {
+                        Button { Task { await updates.check() } } label: {
+                            Label("Check for Updates…", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
+                        }
+                        .help("Check for Updates…")
+                        .accessibilityIdentifier("updates.refresh")
+                    }
+                    AppUpdateAction(updates: updates, isBusy: blockReason != nil, isBusyNow: isBusyNow)
                 }
             }
             if case let .downloading(percent) = updates.phase {
@@ -46,12 +53,12 @@ struct AppUpdateSettingsSection: View {
                     ProgressView().progressViewStyle(.linear)
                 }
             }
-            if let error = updates.localizedOperationError {
+            if let blockReason, updates.phase == .ready {
+                Text(verbatim: L10n.tr(blockReason))
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if let error = updates.localizedOperationError {
                 Text(verbatim: error)
                     .font(.callout).foregroundStyle(.orange).textSelection(.enabled)
-            } else if isBusy && updates.phase == .ready {
-                Text("Return to the library and finish active tasks to install the update.")
-                    .font(.callout).foregroundStyle(.secondary)
             }
             if let release = updates.availableRelease {
                 HStack {
@@ -102,7 +109,7 @@ private struct AppUpdateAction: View {
                         let prepared = try await AppUpdateInstaller.prepare(verifiedDMG: package.file,
                             expectedVersion: release.version, expectedBuild: package.build)
                         return { try prepared.beginHandoff() }
-                    }, flushEdits: { await AppServices.shared.model.flushProjectEdits() },
+                    }, flushEdits: { try await AppServices.shared.model.flushProjectEditsForUpdate() },
                        restart: AppTermination.request)
                 }
             }

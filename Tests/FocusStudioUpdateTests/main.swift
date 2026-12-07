@@ -188,6 +188,19 @@ struct FocusStudioUpdateTests {
         await driver.waitForStart(4)
         let good = try driver.finish(index: 3)
         await fourth.value
+        await test.check()
+        check(test.phase == .ready && FileManager.default.fileExists(atPath: good.path),
+              "checking again while ready keeps an unchanged verified download")
+        busy = false
+        await test.install(isBusyNow: { busy }, prepare: { _, _ in
+            busy = true
+            return { fatalError("must not hand off during other work") }
+        }, flushEdits: { fatalError("must not retry writes during other work") }, restart: { quits += 1 })
+        check(test.phase == .ready && quits == 0, "work starting during staging defers the update before saving")
+        await test.install(isBusyNow: { false }, prepare: refuseHandoff,
+                           flushEdits: { throw CocoaError(.fileWriteOutOfSpace) }, restart: { quits += 1 })
+        check(test.phase == .ready && test.operationError != nil && quits == 0 && FileManager.default.fileExists(atPath: good.path),
+              "failed project save keeps the verified download ready without requesting a restart")
         await test.install(isBusyNow: { false }, prepare: refuseHandoff, flushEdits: {}, restart: {
             test.restartWasRefused()
         })

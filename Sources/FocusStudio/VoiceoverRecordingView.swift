@@ -12,6 +12,7 @@ struct VoiceoverRecordingView: View {
     @StateObject private var recorder = VoiceoverRecorder()
     @State private var startTask: Task<Void, Never>?
     @State private var importing = false
+    @State private var recordingID = UUID()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -38,13 +39,21 @@ struct VoiceoverRecordingView: View {
                 Button {
                     pausePlayback()
                     let position = min(max(0, insertionTime()), max(0, duration - 0.1))
-                    startTask = Task {
+                    model.voiceoverUpdateWork.insert(recordingID)
+                    startTask = Task { @MainActor in
+                        guard !Task.isCancelled else { return }
                         await recorder.start(access: model.microphoneAccess, maximumDuration: duration - position) { url in
                             importing = true
-                            Task {
+                            model.performEditorOperation {
                                 defer { importing = false; try? FileManager.default.removeItem(at: url) }
                                 await completed(url, position)
                             }
+                            // The import now owns its own guard, even if the panel closes.
+                            model.voiceoverUpdateWork.remove(recordingID)
+                        }
+                        // Permission denial can return to idle before SwiftUI renders.
+                        if !Task.isCancelled, recorder.phase == .idle {
+                            model.voiceoverUpdateWork.remove(recordingID)
                         }
                     }
                 } label: {
@@ -59,8 +68,16 @@ struct VoiceoverRecordingView: View {
             }
         }
         .font(.system(size: 10))
+        .onChange(of: recorder.phase) { _, phase in
+            if phase == .idle { model.voiceoverUpdateWork.remove(recordingID) }
+        }
         .onDisappear { cancel() }
         .onChange(of: projectID) { _, _ in cancel() }
     }
-    private func cancel() { startTask?.cancel(); startTask = nil; recorder.cancel() }
+    private func cancel() {
+        startTask?.cancel()
+        startTask = nil
+        recorder.cancel()
+        model.voiceoverUpdateWork.remove(recordingID)
+    }
 }

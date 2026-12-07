@@ -4,6 +4,19 @@ import FocusStudioCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+extension StudioModel {
+    // A timeline edit can replace the editor view while its Task is still
+    // running. Own the update guard for the lifetime of each individual task.
+    func performEditorOperation(_ operation: @escaping @MainActor () async -> Void) {
+        let id = UUID()
+        editorUpdateWork.insert(id)
+        Task { @MainActor in
+            defer { editorUpdateWork.remove(id) }
+            await operation()
+        }
+    }
+}
+
 struct EditorView: View {
     @EnvironmentObject private var model: StudioModel
     @Binding var project: RecordingProject
@@ -393,7 +406,7 @@ struct EditorView: View {
         isApplyingVideoEdit = true
         let projectID = project.id
         model.pendingEditorVideoEditResume = (currentTime, selectedClipID)
-        Task { @MainActor in
+        model.performEditorOperation {
             defer { isApplyingVideoEdit = false }
             do {
                 let edited = try await model.applyVideoEdit(projectID: projectID, operation: operation)
@@ -410,7 +423,7 @@ struct EditorView: View {
         isPlaying = false
         isApplyingVideoEdit = true
         let projectID = project.id
-        Task { @MainActor in
+        model.performEditorOperation {
             defer { isApplyingVideoEdit = false }
             do {
                 let edited = try await model.undoVideoEdit(projectID: projectID)
@@ -426,7 +439,7 @@ struct EditorView: View {
         isPlaying = false
         isApplyingVideoEdit = true
         let projectID = project.id
-        Task { @MainActor in
+        model.performEditorOperation {
             defer { isApplyingVideoEdit = false }
             do {
                 let edited = try await model.redoVideoEdit(projectID: projectID)
@@ -449,7 +462,7 @@ struct EditorView: View {
         isApplyingVideoEdit = true
         let projectID = project.id
         let priorClipIDs = Set(project.videoClips?.map(\.id) ?? [])
-        Task { @MainActor in
+        model.performEditorOperation {
             defer { isApplyingVideoEdit = false }
             do {
                 let edited = try await model.insertEditorMedia(
@@ -481,7 +494,7 @@ struct EditorView: View {
         let projectID = project.id
         let urls = panel.urls
         model.pendingEditorVideoEditResume = (currentTime, selectedClipID)
-        Task { @MainActor in
+        model.performEditorOperation {
             defer { isImportingMedia = false }
             do {
                 _ = try await model.importEditorMedia(from: urls, projectID: projectID)
@@ -498,7 +511,7 @@ struct EditorView: View {
         isImportingMedia = true
         let projectID = project.id
         model.pendingEditorVideoEditResume = (currentTime, selectedClipID)
-        Task { @MainActor in
+        model.performEditorOperation {
             defer { isImportingMedia = false }
             do { _ = try await model.importGlobalMediaToProject(assetIDs: [assetID], projectID: projectID) }
             catch {
@@ -510,7 +523,7 @@ struct EditorView: View {
 
     private func saveMediaToShared(_ assetID: UUID) {
         guard let asset = project.mediaAssets?.first(where: { $0.id == assetID }) else { return }
-        Task { @MainActor in
+        model.performEditorOperation {
             do { _ = try await model.importGlobalMedia(from: [URL(fileURLWithPath: asset.filePath)]) }
             catch { videoEditMessage = error.localizedDescription }
         }
