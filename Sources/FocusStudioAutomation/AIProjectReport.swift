@@ -227,7 +227,7 @@ public enum AIProjectReport {
 
     /// One zoom with its 1-based time-order number and its stable id.
     static func zoomData(index: Int, segment: ZoomSegment, settings: ProjectSettings) -> AIJSONValue {
-        [
+        var data: [String: AIJSONValue] = [
             "index": AIJSONValue(index),
             "id": AIJSONValue(segment.id.uuidString),
             "start": .rounded(segment.start),
@@ -244,6 +244,11 @@ public enum AIProjectReport {
             "kind": AIJSONValue(segment.kind.rawValue),
             "enabled": AIJSONValue(segment.isEnabled),
         ]
+        if !segment.isInstant, let points = segment.automaticSource?.focusPoints {
+            let count = points.count { $0.offset >= 0 && $0.offset < segment.end - segment.start }
+            if count > 0 { data["pan_count"] = AIJSONValue(count) }
+        }
+        return .object(data)
     }
 
     static func chapterData(index: Int, chapter: DemoChapter) -> AIJSONValue {

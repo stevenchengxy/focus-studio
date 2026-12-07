@@ -410,7 +410,7 @@ public struct MCPToolCatalog: Sendable {
         ),
         MCPToolSpec(
             tool: UpdateZoomTool(), title: "Adjust one zoom",
-            description: "Edit one zoom by stable zoom_id from get_project. Speed-only edits preserve automatic cues. Other edits mark the cue manual. Preview motion after editing.",
+            description: "Edit one zoom by stable zoom_id from get_project. Speed-only edits preserve automatic cues. Other edits mark the cue manual. If pan_count is positive, x/y describe the initial focus. Setting either replaces the entire pan path with one target. Preview motion after editing.",
             scope: .project, annotations: MCPToolAnnotations(readOnly: false, idempotent: true)
         ),
         MCPToolSpec(

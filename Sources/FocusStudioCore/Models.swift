@@ -181,6 +181,19 @@ public enum RetainedZoomEntrance: String, Codable, Sendable {
     case explicit
 }
 
+/// A pan inside one zoom. Time is relative to the block, coordinates to the source frame.
+public struct ZoomFocusPoint: Codable, Hashable, Sendable {
+    public var offset: Double
+    public var x: Double
+    public var y: Double
+
+    public init(offset: Double, x: Double, y: Double) {
+        self.offset = offset
+        self.x = x
+        self.y = y
+    }
+}
+
 /// Identifies the captured cue which a hand-edited block has taken over.
 /// This prevents later automatic regeneration from putting the original cue
 /// back underneath the user's shorter, moved, or disabled manual block.
@@ -193,6 +206,8 @@ public struct ZoomAutomaticSource: Codable, Hashable, Sendable {
     /// Exact membership survives regrouping when a global hold delay changes.
     /// Nil means an older project; an empty array means no events of this type.
     public var clickIDs: [UUID]?
+    /// The block owns the initial focus. Subsequent clicks can pan without re-zooming.
+    public var focusPoints: [ZoomFocusPoint]?
     public var typingActivity: [TypingActivity]?
     /// Original pre-edit end used only to migrate cues without exact members.
     public var originalEnd: Double?

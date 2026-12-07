@@ -12,7 +12,8 @@ struct ZoomCameraPath {
 
         init(_ cues: ArraySlice<ZoomSegment>, settings: ProjectSettings) {
             cue = cues.first!
-            automatic = cues.count > 1 ? AutomaticShot(cues, settings: settings) : nil
+            let hasPans = !cue.isInstant && cue.automaticSource?.focusPoints?.isEmpty == false
+            automatic = cues.count > 1 || hasPans ? AutomaticShot(cues, settings: settings) : nil
             timing = automatic?.timing ?? ZoomTiming.resolve(cue, settings: settings)
         }
 
@@ -137,11 +138,15 @@ private struct AutomaticShot {
         timing = ZoomTiming.resolve(envelope, settings: settings)
 
         var compiled: [CameraMove] = []
-        for cue in cues {
+        func appendMove(_ cue: ZoomSegment, to point: ZoomFocusPoint? = nil) {
             let scale = max(1, cue.scale)
-            let target = SIMD4(scale, TimelineMath.clampedFocus(cue.targetX, scale: scale),
-                               TimelineMath.clampedFocus(cue.targetY, scale: scale), cue.resolvedZoomFollowSpeed(settings: settings))
-            let arrival = ZoomTiming.resolve(cue, settings: settings)
+            let target = SIMD4(scale, TimelineMath.clampedFocus(point?.x ?? cue.targetX, scale: scale),
+                               TimelineMath.clampedFocus(point?.y ?? cue.targetY, scale: scale), cue.resolvedZoomFollowSpeed(settings: settings))
+            var arrival = ZoomTiming.resolve(cue, settings: settings)
+            if let point {
+                arrival.start += point.offset
+                arrival.easeIn = min(arrival.easeIn, arrival.end - arrival.start)
+            }
             let previous = compiled.last
             let start = arrival.start
             let source = previous?.pose(at: start, style: settings.screenAnimation) ?? target
@@ -161,6 +166,19 @@ private struct AutomaticShot {
                                        panDuration: arrival.easeIn + extendedPan, source: source,
                                        target: target, incomingVelocity: velocity, brakeDuration: brake,
                                        priorMotion: motion, startsShot: previous == nil))
+        }
+        // Compile internal destinations against the same lens and motion clock.
+        // Even a long chain can then be scrubbed by binary search.
+        for index in cues.indices {
+            let cue = cues[index]
+            appendMove(cue)
+            guard let points = cue.automaticSource?.focusPoints else { continue }
+            let limit = index + 1 < cues.endIndex ? min(cue.end, cues[index + 1].start) : cue.end
+            for point in points where point.x.isFinite && point.y.isFinite &&
+                point.offset >= 0 && cue.start + point.offset < limit &&
+                cue.start + point.offset >= compiled.last!.start {
+                appendMove(cue, to: point)
+            }
         }
         moves = compiled
     }

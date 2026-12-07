@@ -528,8 +528,12 @@ enum FocusStudioE2E {
             duration: 4,
             settings: settings
         )
-        try require(overlapping.count == 2, "separate nearby clicks should create two zoom segments")
-        let secondStart = overlapping[1].start
+        try require(overlapping.count == 1, "rapid clicks must share one editable zoom")
+        guard let nextTarget = overlapping[0].automaticSource?.focusPoints?.first else {
+            throw E2EError.assertionFailed("a merged zoom lost its second click target")
+        }
+        let secondStart = overlapping[0].start + nextTarget.offset
+        try require(abs(secondStart - 1.7) < 0.0001, "a merged pan must preserve click timing")
         let handoff = TimelineMath.zoomState(at: secondStart, segments: overlapping, settings: settings)
         try require(handoff.scale > 1.9, "overlapping zooms must not snap back to 1x at handoff")
         // Hand-off pans take up to handoffPanExtension longer than the ease-in
@@ -1569,7 +1573,7 @@ enum FocusStudioE2E {
         try require(CGImageDestinationFinalize(destination), "could not save click feedback review frame")
     }
 
-    /// Measure camera movement from a fixed purple heading in the actual frames.
+    /// Measure camera movement from a stationary card in the actual frames.
     /// The visible pointer moves independently of that landmark throughout.
     private static func validateCameraFraming(outputDirectory: URL) async throws {
         var spec = SyntheticVideoSpecification()
@@ -1613,26 +1617,25 @@ enum FocusStudioE2E {
         encoded.requestedTimeToleranceBefore = .zero
         encoded.requestedTimeToleranceAfter = .zero
 
-        func titleCenter(_ image: CGImage) throws -> Double {
-            // A horizontal scan through the middle of the title avoids its
-            // antialiased corners and preserves full output-pixel resolution.
+        func cardRightEdge(_ image: CGImage) throws -> Double {
+            // At full travel the violet title is partially clipped. The white
+            // card's right edge remains visible across the entire sweep.
             let row = CGRect(x: 0, y: image.height * 4 / 5, width: image.width, height: 3)
             guard let strip = image.cropping(to: row) else { throw E2EError.assertionFailed("missing title row") }
             let pixels = sampledPixels(strip, width: image.width, height: 1)
-            let purple = (0..<image.width).filter { x in
-                let r = Int(pixels[x * 4]), g = Int(pixels[x * 4 + 1]), b = Int(pixels[x * 4 + 2])
-                return b > 160 && b > r + 55 && b > g + 65
+            let white = (0..<image.width).filter { x in
+                pixels[x * 4] > 220 && pixels[x * 4 + 1] > 220 && pixels[x * 4 + 2] > 220
             }
-            guard purple.count > 100, let first = purple.first, let last = purple.last else {
+            guard white.count > 100, let last = white.last, last < image.width - 1 else {
                 throw E2EError.assertionFailed("camera framing landmark is outside the rendered frame")
             }
-            return Double(first + last) / 2
+            return Double(last)
         }
         var positions: [Double] = [], maxMismatch = 0.0
         for index in 0..<Int(spec.duration * Double(spec.frameRate)) {
             let time = CMTime(value: Int64(index), timescale: Int32(spec.frameRate))
-            let renderedX = try titleCenter(try await encoded.image(at: time).image)
-            let previewX = try titleCenter(try await preview.image(at: time).image)
+            let renderedX = try cardRightEdge(try await encoded.image(at: time).image)
+            let previewX = try cardRightEdge(try await preview.image(at: time).image)
             maxMismatch = max(maxMismatch, abs(renderedX - previewX))
             positions.append(renderedX)
         }
@@ -1673,7 +1676,7 @@ enum FocusStudioE2E {
         for generator in [navigationPreview, navigationExport] {
             func position(at index: Int64) async throws -> Double {
                 let time = CMTime(value: index, timescale: Int32(spec.frameRate))
-                return try titleCenter(try await generator.image(at: time).image)
+                return try cardRightEdge(try await generator.image(at: time).image)
             }
             let reference = try await position(at: 0)
             let outgoing = try await position(at: firstFrame - 1)
@@ -2257,7 +2260,9 @@ enum FocusStudioE2E {
             DemoChapter(start: 5.9, end: 7, title: "回到全景", caption: "停止输入后平滑收回"),
         ]
         TimelineMath.regenerateAutomaticZoomSegments(in: &project)
-        try require(project.zoomSegments.count == 5, "synthetic input handoff needs separate rapid clicks and resumed typing cues")
+        try require(project.zoomSegments.count == 4 &&
+                    project.zoomSegments.first?.automaticSource?.clickIDs == project.clickEvents.prefix(2).map(\.id),
+                    "rapid clicks should share one cue, keeping the interrupted and resumed typing cues distinct")
         _ = try await ProjectVideoRenderer.export(project: project, to: outputURL)
         let exported = AVAssetImageGenerator(asset: AVURLAsset(url: outputURL))
         exported.requestedTimeToleranceBefore = .zero

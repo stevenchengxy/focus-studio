@@ -212,6 +212,12 @@ struct EditorInspectorView: View {
                         authored.automaticSource = takeover.automaticSource
                     }
                     authored.automaticSource?.retainedZoomEntrance = nil
+                    // Timing edits may also promote a new initial focus when
+                    // trimming. Only the focus sliders replace the pan path.
+                    if updated.start == previous.start,
+                       updated.targetX != previous.targetX || updated.targetY != previous.targetY {
+                        authored.automaticSource?.focusPoints = nil
+                    }
                     project.zoomSegments[liveIndex] = authored
                 }
             )

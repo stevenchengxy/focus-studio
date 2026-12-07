@@ -508,16 +508,8 @@ struct EditorTimelineView: View {
 
     /// Copies the selected block right after itself, keeping its look and timing.
     private func duplicateSelectedZoom(duration: Double) {
-        guard let source = project.zoomSegments.first(where: { $0.id == selectedZoomID }) else { return }
-        var copy = source
-        copy.id = UUID()
-        copy.kind = .manual
-        copy.automaticSource = nil
-        let length = source.end - source.start
-        let start = min(source.end, max(0, duration - length))
-        copy.start = start
-        copy.end = min(duration, start + length)
-        guard copy.end > copy.start else { return }
+        guard let source = project.zoomSegments.first(where: { $0.id == selectedZoomID }),
+              let copy = ZoomTiming.duplicate(source, projectDuration: duration) else { return }
         project.zoomSegments.append(copy)
         selectedZoomID = copy.id
         selectedChapterID = nil
