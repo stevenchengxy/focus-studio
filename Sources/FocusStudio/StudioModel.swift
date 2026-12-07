@@ -162,7 +162,7 @@ final class StudioModel: ObservableObject {
     private var recordingCountdownTask: Task<Void, Never>?
     /// The person's Record is waiting for macOS's microphone dialog, before
     /// its countdown (``startRecordingCountdown(allowUnavailableTracking:)``).
-    private var microphoneAccessTask: Task<Void, Never>?
+    @Published private var microphoneAccessTask: Task<Void, Never>?
     /// Identifies the task stored in `recordingCountdownTask`. This is kept
     /// separate from `recordingAttemptID`, which is intentionally cleared as
     /// soon as capture starts. Without a task token, a cancelled countdown's
@@ -173,6 +173,7 @@ final class StudioModel: ObservableObject {
     private var pendingSourceCropInsets: SourceCropInsets?
     private var codexPlanTask: Task<Void, Never>?
     private var codexFinishRequested = false
+    private var failedProjectSaves = Set<UUID>()
     private var projectSaveTask: Task<Void, Never>?
     /// Drag gestures can publish dozens of editor snapshots per second. Keep
     /// only the newest unsaved snapshot instead of queueing a disk write for
@@ -245,18 +246,32 @@ final class StudioModel: ObservableObject {
         return captureEngine.availableTargets.first { $0.id == selectedTargetID }
     }
 
-    /// Install only from an idle library/chat page, never while an editor,
-    /// recording, pending confirmation or an asynchronous operation owns work,
-    /// an AI tool is running a call in the app or one of its jobs (an export,
-    /// say) is still running.
-    var isInstallationBusy: Bool {
-        isBusy || isManagingProjects || isRunningCodexPlan || isSelectingArea
-            || captureEngine.isRecording || isCaptureLive || isFinishingRecording || isExportingFromEditor
-            || (destination != .library && destination != .director)
-            || (assistantSessionIfLoaded?.isRunning ?? false)
-            || assistantSessionIfLoaded?.pendingConfirmation != nil
-            || (automationIsWorking?() ?? false)
+    // Each in-flight operation owns its token, including across view changes.
+    @Published var editorUpdateWork = Set<UUID>()
+    @Published var voiceoverUpdateWork = Set<UUID>()
+    var isEditorOperationInProgress: Bool { !editorUpdateWork.isEmpty }
+    var isVoiceoverInProgress: Bool { !voiceoverUpdateWork.isEmpty }
+
+    /// An open editor is safe once its edits are saved. Block only work that
+    /// cannot be interrupted, and use the same policy again at handoff.
+    var installationBlockReason: String? {
+        if isVoiceoverInProgress { return "Finish or discard the voiceover before updating." }
+        if isSelectingArea || isWaitingForMicrophoneAccess || destination == .countdown || destination == .recording
+            || captureEngine.isRecording || isCaptureLive || isFinishingRecording {
+            return "Finish recording or cancel setup before updating."
+        }
+        if isExportingFromEditor { return "Wait for the export to finish before updating." }
+        if isRunningCodexPlan || isAssistantRunning || assistantSessionIfLoaded?.pendingConfirmation != nil
+            || (automationIsWorking?() ?? false) {
+            return "Finish the AI task or respond to its confirmation before updating."
+        }
+        if isBusy || isManagingProjects || isEditorOperationInProgress {
+            return "Finish the current task before installing the update."
+        }
+        return nil
     }
+
+    var isInstallationBusy: Bool { installationBlockReason != nil }
 
     /// Whether an AI tool is running a call in the app or a detached job
     /// (set by the app's services; nil in tests).
@@ -2450,8 +2465,13 @@ final class StudioModel: ObservableObject {
                     let snapshots = Array(self.pendingProjectSaves.values)
                     self.pendingProjectSaves.removeAll()
                     for snapshot in snapshots {
-                        do { try await self.store.save(snapshot) }
-                        catch { self.show(error) }
+                        do {
+                            try await self.store.save(snapshot)
+                            self.failedProjectSaves.remove(snapshot.id)
+                        } catch {
+                            self.failedProjectSaves.insert(snapshot.id)
+                            self.show(error)
+                        }
                     }
                 }
                 self.projectSaveTask = nil
@@ -2462,6 +2482,29 @@ final class StudioModel: ObservableObject {
 
     func flushProjectEdits() async {
         await projectSaveTask?.value
+    }
+
+    var hasUnsavedProjectEdits: Bool { projectSaveTask != nil || !failedProjectSaves.isEmpty }
+
+    /// Await autosave, including edits made during staging. A previous failed
+    /// write is retried from the latest in-memory version, never a stale copy.
+    func flushProjectEditsForUpdate() async throws {
+        let retry = failedProjectSaves
+        await flushProjectEdits()
+        for id in retry.intersection(failedProjectSaves) {
+            guard let project = activeProject?.id == id ? activeProject : projects.first(where: { $0.id == id })
+            else { continue }
+            do {
+                try await store.save(project)
+                failedProjectSaves.remove(id)
+            } catch { break }
+        }
+        await flushProjectEdits()
+        guard !hasUnsavedProjectEdits else {
+            throw NSError(domain: "FocusStudio.Update", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: L10n.tr("Could not save project changes. Check available storage and try again.")
+            ])
+        }
     }
 
     /// Renders the editor's project for its Export button. The editor shows
@@ -2582,6 +2625,7 @@ final class StudioModel: ObservableObject {
             }
             do {
                 try await store.deleteProject(id: project.id)
+                failedProjectSaves.remove(project.id)
                 outcome.deleted.insert(project.id)
                 projects.removeAll { $0.id == project.id }
             } catch {

@@ -1617,7 +1617,13 @@
 "Preparing update…" = "正在准备更新…";
 "Restarting Focus Studio…" = "正在重启 Focus Studio…";
 "View update" = "查看更新";
-"Return to the library and finish active tasks to install the update." = "请先完成当前任务并返回项目库，再安装更新。";
+"Finish the current task before installing the update." = "请先完成当前任务，再安装更新。";
+"Update paused to protect your work. Try again when ready." = "为保护当前工作，更新已暂停。准备好后请重试。";
+"Finish or discard the voiceover before updating." = "请先完成或放弃旁白录音，再安装更新。";
+"Finish recording or cancel setup before updating." = "请先结束录制或取消录制准备，再安装更新。";
+"Wait for the export to finish before updating." = "请等待导出完成，再安装更新。";
+"Finish the AI task or respond to its confirmation before updating." = "请先完成 AI 任务或处理待确认的请求，再安装更新。";
+"Could not save project changes. Check available storage and try again." = "项目未能保存，请检查可用存储空间后重试。";
 "The update download did not match the release. Try again." = "下载的文件与发布版本不符，请重试。";
 "The update could not be authenticated." = "无法验证更新签名。";
 "The downloaded update did not pass verification." = "下载的更新未通过校验。";

@@ -179,9 +179,9 @@ final class AppUpdateService: ObservableObject {
     /// and handoff. If work started during staging, keep the download for later.
     func install(isBusyNow: @escaping @MainActor () -> Bool,
                  prepare: (AppUpdatePackage, AppUpdateRelease) async throws -> Handoff,
-                 flushEdits: @MainActor () async -> Void, restart: @MainActor () -> Void) async {
+                 flushEdits: @MainActor () async throws -> Void, restart: @MainActor () -> Void) async {
         guard !isChecking, phase == .ready, let package, let release = availableRelease, let id = operationID else { return }
-        let busyMessage = "Return to the library and finish active tasks to install the update."
+        let busyMessage = "Update paused to protect your work. Try again when ready."
         guard !isBusyNow() else { operationError = busyMessage; return }
         operationError = nil
         phase = .installing
@@ -196,7 +196,13 @@ final class AppUpdateService: ObservableObject {
         do {
             guard operationID == id else { return }
             let beginHandoff = try await prepare(package, release)
-            await flushEdits()
+            guard operationID == id else { return }
+            guard !isBusyNow() else {
+                phase = .ready
+                operationError = busyMessage
+                return
+            }
+            try await flushEdits()
             guard operationID == id else { return }
             guard !isBusyNow() else {
                 phase = .ready
@@ -234,7 +240,7 @@ final class AppUpdateService: ObservableObject {
         guard pendingHandoff != nil else { return }
         pendingHandoff = nil
         phase = .ready
-        operationError = "Return to the library and finish active tasks to install the update."
+        operationError = "Update paused to protect your work. Try again when ready."
     }
 
     func resetTransfer() {

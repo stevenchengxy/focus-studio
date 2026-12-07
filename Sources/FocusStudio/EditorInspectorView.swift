@@ -472,7 +472,7 @@ struct EditorInspectorView: View {
 
                     HStack(spacing: 8) {
                         Button("Import image…") {
-                            Task {
+                            model.performEditorOperation {
                                 if let path = await model.importBackgroundImage(for: project) {
                                     project.settings.backgroundStyle = .image
                                     project.settings.backgroundImagePath = path
@@ -1037,7 +1037,7 @@ struct EditorInspectorView: View {
 
                     HStack(spacing: 8) {
                         Button("Import…") {
-                            Task {
+                            model.performEditorOperation {
                                 if let path = await model.importBackgroundMusic(for: project) {
                                     var audio = project.settings.resolvedProductDemoAudio
                                     audio.backgroundMusicPath = path
@@ -1720,7 +1720,7 @@ extension EditorInspectorView {
         let language = L10n.locale.identifier
         isGeneratingChapters = true
         chapterError = nil
-        Task { @MainActor in
+        model.performEditorOperation {
             defer { isGeneratingChapters = false }
             do {
                 let chapters = try await DemoChapterGenerator.generateChapters(

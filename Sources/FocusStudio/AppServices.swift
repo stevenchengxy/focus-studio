@@ -132,7 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return .terminateCancel
         }
         let services = AppServices.shared
-        if updates.phase == .restarting, services.model.isInstallationBusy {
+        if updates.phase == .restarting, services.model.isInstallationBusy || services.model.hasUnsavedProjectEdits {
             updates.restartWasRefused()
             return .terminateCancel
         }

@@ -1618,7 +1618,13 @@
 "Preparing update…" = "Preparing update…";
 "Restarting Focus Studio…" = "Restarting Focus Studio…";
 "View update" = "View update";
-"Return to the library and finish active tasks to install the update." = "Return to the library and finish active tasks to install the update.";
+"Finish the current task before installing the update." = "Finish the current task before installing the update.";
+"Update paused to protect your work. Try again when ready." = "Update paused to protect your work. Try again when ready.";
+"Finish or discard the voiceover before updating." = "Finish or discard the voiceover before updating.";
+"Finish recording or cancel setup before updating." = "Finish recording or cancel setup before updating.";
+"Wait for the export to finish before updating." = "Wait for the export to finish before updating.";
+"Finish the AI task or respond to its confirmation before updating." = "Finish the AI task or respond to its confirmation before updating.";
+"Could not save project changes. Check available storage and try again." = "Could not save project changes. Check available storage and try again.";
 "The update download did not match the release. Try again." = "The update download did not match the release. Try again.";
 "The update could not be authenticated." = "The update could not be authenticated.";
 "The downloaded update did not pass verification." = "The downloaded update did not pass verification.";
