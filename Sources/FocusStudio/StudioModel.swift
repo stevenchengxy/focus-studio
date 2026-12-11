@@ -13,7 +13,7 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class StudioModel: ObservableObject {
-    enum Destination {
+    enum Destination: String {
         case library
         case director
         case recorder
@@ -962,6 +962,7 @@ final class StudioModel: ObservableObject {
         target: CaptureTargetInfo,
         settings: RecordingSettings,
         duration: TimeInterval?,
+        recordingControlConnectionID: UUID? = nil,
         allowUnavailableTracking: Bool = false
     ) -> UUID? {
         guard canBeginRecordingCountdown else { return nil }
@@ -974,6 +975,7 @@ final class StudioModel: ObservableObject {
         // sees the countdown in the control bar on every display, which names
         // the AI tool, and can cancel it there.
         attempt.requester = automationRequester?()
+        attempt.recordingControlConnectionID = recordingControlConnectionID
         let attemptID = attempt.id
         currentRecording = attempt
         recordingActionReceipts.removeAll()
@@ -1379,13 +1381,54 @@ final class StudioModel: ObservableObject {
     /// paused. Pausing or resuming twice at once, or while the recording is
     /// being saved or discarded, does nothing.
     func toggleRecordingPause() async {
-        guard isCaptureLive, !isChangingRecordingPause, !captureEngine.isChangingPauseState,
-              !isBusy, !isFinishingRecording, captureEngine.state != .stopping else { return }
-        let pausing = !isRecordingPaused
+        guard canChangeRecordingPause else { return }
+        do {
+            try await changeRecordingPause(to: !isRecordingPaused, fromAutomation: false)
+        } catch {
+            show(error)
+        }
+    }
+
+    private var canChangeRecordingPause: Bool {
+        isCaptureLive && !isChangingRecordingPause && !captureEngine.isChangingPauseState
+            && !isBusy && !isFinishingRecording && captureEngine.state != .stopping
+    }
+
+    func setRecordingPaused(_ paused: Bool, recordingID: UUID, connectionID: UUID) async throws -> AIJSONValue {
+        guard let attempt = currentRecording, attempt.id == recordingID, attempt.isLive,
+              attempt.recordingControlConnectionID == connectionID else {
+            throw AIToolError.failed("Use the live recording_id started by this MCP connection.")
+        }
+        guard canChangeRecordingPause else {
+            throw AIToolError.failed("The recording is changing state. Check get_status before trying again.")
+        }
+        let changed = paused != isRecordingPaused
+        if changed {
+            if !paused && !attempt.pausedByAutomation {
+                throw AIToolError.failed("The person paused this recording. Ask them to resume it from the control bar.")
+            }
+            try Task.checkCancellation()
+            try await changeRecordingPause(to: paused, fromAutomation: true)
+        }
+        guard let current = currentRecording, current.id == recordingID, current.isLive,
+              recordingPhase == .recording, current.isPaused == paused else {
+            throw AIToolError.failed("The recording changed during the request. Check get_status.")
+        }
+        var receipt: [String: AIJSONValue] = [
+            "recording_id": AIJSONValue(recordingID.uuidString), "state": "recording",
+            "paused": AIJSONValue(paused), "changed": AIJSONValue(changed)
+        ]
+        if let elapsed = recordingElapsed { receipt["elapsed"] = AIJSONValue(elapsed) }
+        if let remaining = recordingRemaining { receipt["remaining"] = AIJSONValue(remaining) }
+        return .object(receipt)
+    }
+
+    private func changeRecordingPause(to pausing: Bool, fromAutomation: Bool) async throws {
         recordingObservation = nil
         isChangingRecordingPause = true
         defer { isChangingRecordingPause = false }
         if pausing {
+            currentRecording?.pausedByAutomation = fromAutomation
             cancelAutomaticStop()
             // The engine stops counting at once and flushes what it recorded
             // afterwards (up to seconds). Read as paused from the click on,
@@ -1406,9 +1449,9 @@ final class StudioModel: ObservableObject {
                 try await pauseCapture.resume(captureEngine)
             }
         } catch {
-            // The capture stays paused after a failed pause or resume; the
-            // intervals below say so, and Finish still saves what it recorded.
-            show(error)
+            syncRecordingIntervals()
+            if captureEngine.wasStoppedByUser { await stopRecording() }
+            throw error
         }
         syncRecordingIntervals()
         if captureEngine.wasStoppedByUser { await stopRecording() }

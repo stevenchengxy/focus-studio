@@ -81,6 +81,7 @@ enum RecordingSessionRegression {
         try await optionsForThisRecordingOnly()
         try await browserContentOnlyForThisRecording()
         try await discardEndsTheAttempt()
+        try await mcpPauseControl()
         try await pausedTimeIsNotRecorded()
         try await pauseReadsPausedAtOnce()
         try await stopOrCancelWhilePaused()
@@ -206,6 +207,10 @@ enum RecordingSessionRegression {
         let status = try await fixture.succeed(bridge, "get_status", [:])
         try expect(Date().timeIntervalSince(asked) < 1 && status.structuredContent?["recording"]?["state"] == "recording" && status.structuredContent?["recording"]?["remaining"] == 4,
                    "get_status answers while wait_for_recording waits: \(status.json)")
+        let control = status.structuredContent?["control"]
+        try expect(control?["recording_id"] == .null && control?["source_id"] == .null && control?["owns_recording"] == false
+                   && control?["interaction_mode"] == "manual" && control?["edit_blocker"]?["code"] == "recording_in_progress",
+                   "A client can see that recording blocks editing without receiving the local take's identifiers")
         try expect(bridge.queue.waitingCount == 0 && bridge.jobs.runningJobIDs.isEmpty && detaching.jobs.runningJobIDs.isEmpty, "wait_for_recording holds no turn and is no job")
 
         capture.holdFinish = true
@@ -471,6 +476,74 @@ enum RecordingSessionRegression {
         clock.advance(by: 0.5)
         try await waitUntil("The rest of the duration did not stop the recording") { model.destination == .editor }
         try expect(capture.finishes == 1 && model.projects.count == 1, "One stop once 5 s are recorded")
+    }
+
+    private static func mcpPauseControl() async throws {
+        let fixture = try await SessionFixture()
+        defer { fixture.cleanup() }
+        let (model, capture) = (fixture.model, fixture.capture)
+        let bridge = AutomationBridge(model: model)
+        let owner = UUID()
+        var options = AIRecordingOptions(duration: 10)
+        options.recordingControlConnectionID = owner
+        let id = try model.startRecording(target: fixture.target, options: options)
+
+        func call(_ name: String, id: UUID, from connection: UUID) async throws -> MCPToolCallResult {
+            let result = await bridge.call(toolName: name, arguments: ["recording_id": id.uuidString], workingDirectory: nil,
+                                           clientName: "Codex", recordingControlConnectionID: connection, progress: nil)
+            guard case let .result(receipt) = result else { throw SessionFailure("Missing pause control receipt") }
+            return receipt
+        }
+
+        let countdown = try await call("pause_recording", id: id, from: owner)
+        try expect(countdown.isError && capture.pauses == 0, "Pause is refused during countdown")
+        try await fixture.runCountdown()
+        try await waitUntil("The recording did not start") { model.recordingPhase == .recording }
+        fixture.clock.advance(by: 2)
+        let foreign = try await call("pause_recording", id: id, from: UUID())
+        try expect(foreign.isError && capture.pauses == 0, "Connections with the same display name still have distinct ownership")
+        let paused = try await call("pause_recording", id: id, from: owner)
+        let repeatPause = try await call("pause_recording", id: id, from: owner)
+        func status(from connection: UUID) async throws -> AIJSONValue? {
+            let result = await bridge.call(toolName: "get_status", arguments: [:], workingDirectory: nil,
+                                           clientName: "Codex", recordingControlConnectionID: connection, progress: nil)
+            guard case let .result(receipt) = result, !receipt.isError else { throw SessionFailure("Missing recording status") }
+            return receipt.structuredContent?["control"]
+        }
+        let ownerStatus = try await status(from: owner)
+        let otherStatus = try await status(from: UUID())
+        try expect(ownerStatus?["owns_recording"] == true && ownerStatus?["paused_by"] == "automation"
+                   && ownerStatus?["recording_id"]?.stringValue == id.uuidString && ownerStatus?["source_id"]?.stringValue == fixture.target.id,
+                   "The owning connection can recover its recording and source IDs")
+        try expect(otherStatus?["owns_recording"] == false && otherStatus?["paused_by"] == "automation"
+                   && otherStatus?["recording_id"] == .null && otherStatus?["source_id"] == .null,
+                   "Another approved connection sees the pause state without receiving the recording or its target")
+        try expect(paused.structuredContent?["paused"] == true && paused.structuredContent?["changed"] == true
+                   && repeatPause.structuredContent?["changed"] == false && capture.pauses == 1, "Pausing twice applies one pause")
+        fixture.clock.advance(by: 20)
+        try expect(model.recordingElapsed == 2 && model.recordingRemaining == 8, "Paused time is excluded from recorded duration and its deadline")
+        let resumed = try await call("resume_recording", id: id, from: owner)
+        let repeatResume = try await call("resume_recording", id: id, from: owner)
+        try expect(resumed.structuredContent?["paused"] == false && resumed.structuredContent?["changed"] == true
+                   && repeatResume.structuredContent?["changed"] == false && capture.resumes == 1, "Resuming twice applies one resume")
+        await model.toggleRecordingPause()
+        let personPaused = try await call("pause_recording", id: id, from: owner)
+        let takeover = try await call("resume_recording", id: id, from: owner)
+        try expect(model.externalControlStatus(permissions: model.permissionStatus, connectionID: owner)?["paused_by"] == "person",
+                   "An owner can tell when resuming requires the person")
+        try expect(personPaused.structuredContent?["changed"] == false && takeover.isError && capture.resumes == 1 && model.isRecordingPaused,
+                   "A redundant pause cannot claim a pause initiated by the person")
+        await model.stopRecording()
+        let next = try model.startRecording(target: fixture.target, options: AIRecordingOptions())
+        try await fixture.runCountdown()
+        try await waitUntil("The next recording did not start") { model.recordingPhase == .recording }
+        let stale = try await call("pause_recording", id: id, from: owner)
+        let manual = try await call("pause_recording", id: next, from: owner)
+        try expect(stale.isError && manual.isError && !model.isRecordingPaused, "Stale ids and live recordings started outside MCP cannot be controlled")
+        let localTake = try await status(from: owner)
+        try expect(localTake?["recording_id"] == .null && localTake?["source_id"] == .null && localTake?["owns_recording"] == false
+                   && localTake?["edit_blocker"]?["code"] == "recording_in_progress", "A local take has no external owner")
+        await model.stopRecording()
     }
 
     /// stop_recording and Finish save a paused recording, and Cancel

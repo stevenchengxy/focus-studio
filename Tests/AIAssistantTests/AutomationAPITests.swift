@@ -538,7 +538,7 @@ extension AIAssistantTests {
         let paused = try await GetStatusTool().run(arguments: [:], context: context, progress: { _ in })
         let pausedData = try structured(paused, "get_status paused")
         check(pausedData["recording"] == ["state": "recording", "elapsed": 12.3, "remaining": 7.7, "paused": true, "error": nil]
-              && paused.text.contains("paused by the person") && paused.text.contains("7.7 s of recording remain once they resume"), "paused: \(paused.text) \(pausedData)")
+              && paused.text.contains("paused") && paused.text.contains("7.7 s of recording remain after resume"), "paused: \(paused.text) \(pausedData)")
         app.isRecordingPaused = false
         app.pausedRemaining = nil
         app.recordingPhase = .countdown

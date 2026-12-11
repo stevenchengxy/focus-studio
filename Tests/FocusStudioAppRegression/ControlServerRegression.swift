@@ -67,6 +67,7 @@ enum ControlServerRegression {
         guard case let .result(_, value) = hello, let reply = try? ControlHelloReply.decode(value) else { throw ServerFailure("hello must succeed: \(hello.json)") }
         try expect(reply == ControlHelloReply(appVersion: "1.5.0-test", appPath: "/Applications/Focus Studio Test.app", pid: getpid()), "hello reply: \(value)")
 
+        try expect(server.lastSuccessfulCheck == nil, "A handshake alone does not verify tool control")
         // A call through approval and the bridge.
         let status = try await client.request("call", ControlCall(tool: "get_status").json)
         let statusResult = try status.toolResult()
@@ -74,6 +75,7 @@ enum ControlServerRegression {
         try expect(fixture.approver.requests.count == 1 && fixture.approver.requests[0].clientName == "Claude Code" && fixture.approver.requests[0].toolName == "get_status",
                    "The first call asked the person once: \(fixture.approver.requests)")
         try expect(fixture.store.approval(for: fixture.identity.value!.key)?.clientName == "Claude Code", "The approval is remembered")
+        try expect(server.lastSuccessfulCheck?.client == "Claude Code", "The approved status check reaches the app")
         try expect(windowRequests == 0 && fixture.model.destination == .library, "A read-only call does not touch the window")
 
         let zoom = try await client.request("call", ControlCall(tool: "add_zoom", arguments: ["project_id": AIJSONValue(fixture.project.id.uuidString), "start": 0.1, "end": 0.6, "x": 0.5, "y": 0.5]).json)

@@ -76,17 +76,18 @@ Focus Studio 是一个面向各类产品的原生 macOS Demo 录制与编辑器�
 - **麦克风权限先确认**：要录麦克风时（你在上面的询问里允许了，或录制器里本来就开着麦克风），Focus Studio 在倒计时之前先确认 macOS 是否允许它使用麦克风：从没问过时，macOS 的麦克风授权对话框在倒计时之前出现，等你回答后才开始倒计时，不会在录制中弹出；AI 工具的调用最多等 60 秒，没有回答就不录制（对话框可能还开着，之后的回答只由 macOS 记住，不会再开始录制）。如果你在 **系统设置 › 隐私与安全性 › 麦克风** 里关掉了 Focus Studio（或在对话框里选了不允许），AI 工具的这次录制不会开始，调用返回错误（`status` 为 `microphone_unavailable`），AI 可以改用 `microphone: false` 只录画面。你自己点录制和应用内的 AI 助手也在倒计时之前等 macOS 的回答，之后照旧开始录制。
 - **路径与保护**：相对路径按 AI 工具当前的工作目录解析。导出默认不覆盖已有文件（`overwrite: true` 才覆盖），也不会写项目自己的 `raw.mp4` 和素材；项目库只由应用写入，外部工具不能直接改 `project.json`。
 - **长操作**：导出和拼接发送进度通知。一个调用从到达 Focus Studio 算起约 200 秒后仍在进行时返回 `job_id`，用 `wait_for_job` 继续等；这 200 秒还扣除了 helper 启动应用、建立连接已经用掉的时间，等待批准、排队和等你回答声音询问、macOS 麦克风授权的时间也都算在内，所以新 AI 工具的第一次调用同样会在 Codex 的 300 秒超时之内得到回答。批准面板 2 分钟内没人处理时，这次调用不执行，返回错误提示 AI 请你点允许后再调用一次（面板保持打开，再调用会等同一个面板）；极少数情况下（helper 启动和连接应用用了很久）调用的时间会先用完，这时返回 `waiting_for_approval`，处理方式相同。排队时时间用完（例如另一个 AI 工具的调用一直占着），调用同样不执行，返回 `waiting_for_turn`，AI 再调用一次即可；还在等你回答声音询问或 macOS 的麦克风授权时，调用返回 `job_id`，AI 用 `wait_for_job` 取得录制结果。Codex 0.141.0 起默认 300 秒的工具超时足够，一般不需要改配置；更早的 Codex 默认只等 120 秒，请更新，或在 `~/.codex/config.toml` 的 `[mcp_servers.focus-studio]` 下设置 `tool_timeout_sec = 300`，详见 [安装与首次使用](docs/INSTALL.md) 的常见问题。
-- **操作边界**：MCP 可在一次录制中执行有边界的点击、滚动与输入，并能读取时间线、分析节奏、编辑片段和素材；这些动作及结果均由 Focus Studio 执行和记录。外部 MCP 不开放付费生成或任意 Shell 命令。应用内助手的付费生成仍需展示所选模型和费用并由用户确认。
+- **操作边界**：MCP 可在一次录制中执行有边界的点击、滚动与输入，并能读取时间线、分析节奏、编辑片段和素材；这些动作及结果均由 Focus Studio 执行和记录。Codex 可请求生成旁白，付费调用由用户在客户端确认。图像和视频生成通过应用内助手使用。
 
-46 个工具（以下按用途归类）：
+当前源码提供 57 个 MCP 工具。已安装版本可通过 `tools/list` 查询自己的工具清单。
 
 | 类别 | 工具 |
 | --- | --- |
 | 状态与项目 | `get_status`、`list_projects`、`get_project`、`rename_project`、`delete_project`（移到废纸篓） |
 | 导入 | `import_video`、`create_screenshot_demo` |
-| 录制与操作 | `list_recording_sources`、`start_recording`、`capture_recording_frame`、`perform_recording_action`、`perform_recording_text`、`stop_recording`、`wait_for_recording` |
-| 剪辑与素材 | `analyze_demo_pacing`、`create_demo_cut`、`get_timeline`、`list_media_assets`、`list_global_media_assets`、`import_global_media_asset`、`add_global_media_to_project`、`import_media_asset`、`insert_media_asset`、`split_clip`、`trim_clip`、`delete_clip`、`move_clip`、`set_transition`、`set_clip_audio`、`set_image_duration`、`undo_clip_edit`、`redo_clip_edit` |
-| 镜头与外观 | `update_zoom`、`add_zoom`、`remove_zoom`、`set_zoom_style`、`update_settings`（含导出宽度和帧率）、`set_chapters`、`set_background_image`、`set_background_music`、`set_sound_effects` |
+| 录制与操作 | `prepare_demo_page`、`list_recording_sources`、`start_recording`、`capture_recording_frame`、`perform_recording_action`、`perform_recording_text`、`pause_recording`、`resume_recording`、`stop_recording`、`wait_for_recording` |
+| 剪辑与素材 | `analyze_demo_pacing`、`create_demo_cut`、`get_timeline`、`resolve_timeline_frame`、`list_media_assets`、`list_global_media_assets`、`import_global_media_asset`、`add_global_media_to_project`、`import_media_asset`、`insert_media_asset`、`split_clip`、`trim_clip`、`delete_clip`、`move_clip`、`set_transition`、`set_clip_audio`、`set_image_duration`、`undo_clip_edit`、`redo_clip_edit` |
+| 镜头与外观 | `update_zoom`、`add_zoom`、`remove_zoom`、`add_region_effect`、`update_region_effect`、`delete_region_effect`、`set_zoom_style`、`update_settings`（含导出宽度和帧率）、`set_chapters`、`set_background_image` |
+| 声音与旁白 | `list_speech_models`、`generate_voiceover`、`edit_voiceover`、`set_audio_mix`、`set_background_music`、`set_sound_effects` |
 | 输出 | `capture_frame`（直接返回图片）、`export_project`、`assemble_video`、`list_assets` |
 | 长任务 | `wait_for_job` |
 

@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreGraphics
 import Darwin
 import FocusStudioAutomation
@@ -77,13 +78,18 @@ enum MCPEndToEndRegression {
         try ControlServerRegression.expect(saved.settings.resolvedZoomFollowSpeed == 0.5 && saved.zoomSegments.allSatisfy { $0.zoomFollowSpeed == nil },
                                            "Both zooms inherit the project's speed after the override is cleared and the project reopens")
         let export = fixture.cwd.appendingPathComponent("out/e2e.mp4")
-        try ControlServerRegression.expect(((try? FileManager.default.attributesOfItem(atPath: export.path)[.size] as? Int) ?? 0) > 1_000, "The export is in the client's folder")
+        let movie = AVURLAsset(url: export)
+        let duration = try await movie.load(.duration).seconds
+        try ControlServerRegression.expect(abs(duration - 1.0) < 1.0 / 24.0, "The exported movie has the edited duration: \(duration)")
+        let generator = AVAssetImageGenerator(asset: movie)
+        let (image, _) = try await generator.image(at: CMTime(seconds: 0.5, preferredTimescale: 600))
+        try ControlServerRegression.expect(image.width == 1280 && image.height > 0, "The exported preview frame decodes at the requested width")
         try ControlServerRegression.expect(FileManager.default.fileExists(atPath: fixture.cwd.appendingPathComponent("clip.mp4").path), "The imported video is copied, not moved")
 
         // Approval: asked once, for the client as it introduced itself and the program behind the helper.
-        try ControlServerRegression.expect(fixture.approvals.count == 1 && fixture.approvals[0].clientName == "Claude Code" && fixture.approvals[0].toolName == "get_status"
-                                           && fixture.approvals[0].clientVersion == "2.1.0-e2e",
-                                           "One approval request, for Claude Code's first call: \(fixture.approvals)")
+        try ControlServerRegression.expect(fixture.approvals.count == 1 && fixture.approvals[0].clientName == "Codex" && fixture.approvals[0].toolName == "get_status"
+                                           && fixture.approvals[0].clientVersion == "0.0.0-e2e",
+                                           "One approval request for the test client's first call: \(fixture.approvals)")
         let program = fixture.approvals[0].identity
         // python3 is a generic host: the approval is keyed by the script it runs, so it does not cover every python program.
         guard let resolvedDriver = realpath(driver, nil) else { throw ServerFailure("realpath \(driver)") }
@@ -96,7 +102,7 @@ enum MCPEndToEndRegression {
         try ControlServerRegression.expect(windowRequests >= 5, "Navigating calls put the window on screen: \(windowRequests)")
         try await ControlServerRegression.waitUntil("the helper's connection to close") { server.connectionCount == 0 }
         try ControlServerRegression.expect(fixture.activity.running.isEmpty && server.runningCallCount == 0, "Nothing is left running")
-        print("MCPEndToEndRegression: PASS (\(line.dropFirst("mcp_e2e.py: PASS ".count)); app side: library empty, project in the test Trash with its rename, zoom and settings, export in the client's folder, one approval for Claude Code keyed to \(program.programName), \(windowRequests) window requests, connection closed; \(String(format: "%.1f", Date().timeIntervalSince(started))) s)")
+        print("MCPEndToEndRegression: PASS (\(line.dropFirst("mcp_e2e.py: PASS ".count)); app side: library empty, edited MP4 decoded, one approval for the Codex test client keyed to \(program.programName), \(windowRequests) window requests, connection closed; \(String(format: "%.1f", Date().timeIntervalSince(started))) s)")
     }
 }
 

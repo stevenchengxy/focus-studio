@@ -83,6 +83,13 @@ enum AssistantControlRegression {
                    "Permissions come from the injected probes, got \(status.data?["permissions"].map { "\($0)" } ?? "nil")")
         try expect(model.permissionStatus == AIPermissionStatus(screenRecording: false, accessibility: true, inputMonitoring: false) && model.recordingElapsed == nil,
                    "Nothing is recording")
+        let external = model.makeAutomationContext(projectID: nil, workingDirectory: nil)
+        let preflight = try await GetStatusTool().run(arguments: [:], context: external, progress: { _ in })
+        let control = preflight.data?["control"]
+        try expect(control?["edit_blocker"] == .null && control?["start_recording_blocker"]?["code"] == "screen_recording_permission",
+                   "Missing Screen Recording prevents recording while permitting edits")
+        try expect(control?["microphone_authorization"]?.stringValue == model.microphoneAccess.authorization.rawValue
+                   && model.microphoneAccess.requestCount == 0, "Reading microphone authorization must never request it")
         try expect(model.libraryDirectory == fixture.store.projectsDirectory && model.destination == .editor, "The library root is the store's; reads never navigate")
 
         model.closeEditor()

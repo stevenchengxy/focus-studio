@@ -38,7 +38,7 @@ send '{"jsonrpc":"2.0","method":"notifications/initialized"}'
 1. 退出 Focus Studio，确认 `pgrep -x FocusStudio` 没有输出。
 2. `send '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'`
 
-期望：`$QA/out` 里返回 24 个工具（与 `Tests/MCPTests/v1-tools.txt` 一致）；`pgrep -x FocusStudio` 仍然没有输出，Dock 里没有 Focus Studio。
+期望：`$QA/out` 里返回与 `Tests/MCPTests/v1-tools.txt` 顺序和名称一致的工具列表；`pgrep -x FocusStudio` 仍然没有输出，Dock 里没有 Focus Studio。
 
 ## 2. 第一次调用时在后台启动应用
 
@@ -57,6 +57,8 @@ send '{"jsonrpc":"2.0","method":"notifications/initialized"}'
 请记录：从发出调用到返回用了多久（冷启动加上加载项目库，应在 30 秒以内），以及批准面板上显示的程序。
 
 可选（约 4 分钟）：结束会话、重新开一个（shell 的批准只对一个连接有效），发出 `get_status` 后不理会批准面板。期望：面板自己的 2 分钟超时先到，调用返回 `isError`，说明没人回答（“nobody answered within 120 seconds”），面板仍然开着；再发一次 `get_status` 并继续不理会，它加入同一个面板。调用的时间（从到达应用算起约 200 秒，扣除 helper 启动应用和连接的时间）先用完时返回的则是 `structuredContent.status` 为 `waiting_for_approval` 的 `isError`（`scripts/test.sh` 用缩短的时间覆盖了这种情况）；之后点 **允许**，下一次调用立即执行。
+
+在「设置 › AI 工具」核对两处状态。客户端条目的「MCP 已注册」表示已写入该客户端的配置。当前会话成功执行 `get_status` 后，页面上方应显示本次应用运行中最近验证成功的客户端和时间。单独握手或只列出工具时不会产生这条记录。
 
 ## 3. 编辑时窗口可见但不抢焦点
 

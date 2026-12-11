@@ -8,11 +8,14 @@ rename_project
 delete_project
 import_video
 create_screenshot_demo
+prepare_demo_page
 list_recording_sources
 start_recording
 capture_recording_frame
 perform_recording_action
 perform_recording_text
+pause_recording
+resume_recording
 stop_recording
 wait_for_recording
 analyze_demo_pacing

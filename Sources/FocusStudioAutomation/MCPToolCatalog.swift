@@ -232,7 +232,7 @@ public struct MCPToolCatalog: Sendable {
         // Status and the library.
         MCPToolSpec(
             tool: GetStatusTool(), title: "Get status",
-            description: "Report Focus Studio's state: its version, whether it is counting down or recording (recording.elapsed: seconds recorded, paused time left out; recording.paused: whether the person paused it; recording.remaining: seconds of recording left when a duration will stop it), which project is open in the editor, how many projects the library has, which macOS permissions it holds (Screen Recording is needed to record; Accessibility and Input Monitoring give automatic zooms on clicks and typing) and the bundled music and background image IDs for set_background_music and set_background_image. Call it first to check that recording will work.",
+            description: "Check the connection to Focus Studio, the open editor, recording state and remaining time, macOS permissions, and bundled background and music IDs. control reports the app page, interaction_mode, owns_recording, paused_by (person/automation/null), and microphone_authorization without prompting. Only the connection that started the active take receives its recording_id and source_id; both are null for every other caller. Check control.edit_blocker or control.start_recording_blocker for the current blocker code and recovery message (null when clear). Recording still requires a valid source and any consent for the requested audio.",
             scope: .global, annotations: .reads
         ),
         MCPToolSpec(
@@ -270,6 +270,11 @@ public struct MCPToolCatalog: Sendable {
         ),
         // Recording.
         MCPToolSpec(
+            tool: PrepareDemoPageTool(), title: "Prepare a website for recording",
+            description: "Open the requested HTTP or HTTPS website visibly in Chrome or Safari. Returns the browser window as source.id and recommended recording_options. To record that window, pass its ID as source to start_recording and include the recording options as top-level arguments. Preparation alone does not start capture. Inspect a fresh recording frame before acting on page contents.",
+            scope: .global, annotations: MCPToolAnnotations(readOnly: false, openWorld: true), detaches: false
+        ),
+        MCPToolSpec(
             tool: ListRecordingSourcesTool(), title: "List recording sources",
             description: "Refresh and list what can be recorded: every display (the main display first) and the largest visible windows, each with its source id, kind, app, title and size in points. Focus Studio shows its recorder screen for this, saving and closing the editor if it is open. Needs the Screen Recording permission (see get_status).",
             // Not read-only: it switches Focus Studio to its recorder screen.
@@ -300,13 +305,23 @@ public struct MCPToolCatalog: Sendable {
             scope: .global, annotations: MCPToolAnnotations(readOnly: false, destructive: true, idempotent: true, openWorld: true), detaches: false
         ),
         MCPToolSpec(
+            tool: RecordingPauseTool(paused: true), title: "Pause recording",
+            description: RecordingPauseTool(paused: true).summary,
+            scope: .global, annotations: MCPToolAnnotations(readOnly: false, idempotent: true)
+        ),
+        MCPToolSpec(
+            tool: RecordingPauseTool(paused: false), title: "Resume recording",
+            description: RecordingPauseTool(paused: false).summary,
+            scope: .global, annotations: MCPToolAnnotations(readOnly: false, idempotent: true)
+        ),
+        MCPToolSpec(
             tool: StopRecordingTool(), title: "Stop recording",
             description: "Stop the current recording now (also one whose duration is still running, or one the person paused) and wait until Focus Studio has saved it as a new project, with automatic zooms on the recorded clicks and typing, and opened it in the editor. Returns state \"finished\" with the project_id, title, duration in seconds, source size and number of zooms. A stop already under way (the person's Finish, the duration running out) is joined, never repeated.",
             scope: .global, annotations: MCPToolAnnotations(readOnly: false)
         ),
         MCPToolSpec(
             tool: WaitForRecordingTool(), title: "Wait for recording",
-            description: "Wait, without stopping it, until the current recording ends: the person clicks Finish or Cancel, its duration runs out, or stop_recording is called. Returns state \"finished\" with the project_id and duration once the project is saved and open in the editor, or \"cancelled\" when the person cancelled (nothing is saved). Waits at most timeout_seconds (default 120, at most 240); if the recording has not ended by then, it returns the state it is still in and you call it again: \"countdown\" (the countdown or the capture start), \"recording\" (with paused, true while the person has paused it; elapsed, the seconds recorded; and remaining with a duration, which does not count down while paused) or \"stopping\" (the recording is being saved). Returns state \"idle\" when nothing is recording, with how the last recording ended (and its project_id if it was saved) in last_recording. Other calls, get_status included, keep working while it waits.",
+            description: "Wait, without stopping it, until the current recording ends: the person clicks Finish or Cancel, its duration runs out, or stop_recording is called. Returns state \"finished\" with the project_id and duration once the project is saved and open in the editor, or \"cancelled\" when the person cancelled (nothing is saved). Waits at most timeout_seconds (default 120, at most 240); if the recording has not ended by then, it returns the state it is still in and you call it again: \"countdown\" (the countdown or the capture start), \"recording\" (with paused, true while capture is paused; elapsed, the seconds recorded; and remaining with a duration, which does not count down while paused) or \"stopping\" (the recording is being saved). Returns state \"idle\" when nothing is recording, with how the last recording ended (and its project_id if it was saved) in last_recording. Other calls, get_status included, keep working while it waits.",
             // Bounds its own wait, so it is never turned into a job.
             scope: .global, annotations: .reads, detaches: false
         ),
@@ -539,9 +554,9 @@ public struct MCPToolCatalog: Sendable {
     public static let instructions = """
     Focus Studio records and edits demos. Only Focus Studio writes its library: never edit project.json directly.
 
-    Record: get_status → list_recording_sources → start_recording (bounded duration, countdown and control bar) → demo → stop_recording. wait_for_recording waits for a manual take. For Codex use interaction_mode codex; call capture_recording_frame before each perform_recording_action or perform_recording_text. observation_id is single-use; x/y use the full image. Text needs a focused webpage field and never presses Enter. Actions from your own tools are not intercepted.
+    Record: get_status → list_recording_sources → start_recording (duration, countdown, control bar) → stop_recording. For a website, prepare_demo_page returns the exact window source. Use pause_recording/resume_recording on your own take and wait_for_recording for a manual take. In interaction_mode codex, capture_recording_frame before each perform_recording_action or perform_recording_text. observation_id is single-use. Text needs a focused webpage field. Actions from your own tools are untracked.
 
-    Edit: get_timeline → resolve_timeline_frame (exact output time; read-only, no seek) → capture_frame → split_clip/trim_clip/delete_clip/move_clip. Media: list_global_media_assets or import_global_media_asset → add_global_media_to_project → insert_media_asset (use returned local ID). import_media_asset imports to a project. Adjust transitions, audio and zooms; preview with capture_frame, export_project. First edit creates a copy: use its project_id. Undo/redo with undo_clip_edit/redo_clip_edit. Preserve answers and speech. import_video creates a project from a file.
+    Edit: get_timeline → resolve_timeline_frame → capture_frame → split_clip/trim_clip/delete_clip/move_clip. Use the first clip edit's returned project_id. Undo/redo with undo_clip_edit/redo_clip_edit. import_video creates a project. For shared media: list_global_media_assets or import_global_media_asset → add_global_media_to_project → insert_media_asset (use the returned project asset ID). Preview with capture_frame and export with export_project.
 
     Conventions:
     - Times are seconds in the recording.

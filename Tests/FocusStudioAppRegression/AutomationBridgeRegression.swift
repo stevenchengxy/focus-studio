@@ -299,6 +299,23 @@ enum AutomationBridgeRegression {
         try expect(sharedPath == fixture.model.sharedAssetsDirectory.path && sharedPath.hasPrefix(fixture.root.path), "Without a project, the test library's own AI Assets folder: \(sharedPath)")
         let status = try await fixture.succeed(bridge, "get_status", [:])
         try expect(status.structuredContent?["library_count"] == 2 && status.structuredContent?["open_project_id"]?.stringValue == first.id.uuidString, "get_status: \(status.text)")
+        let control = status.structuredContent?["control"]
+        try expect(control?["connected"] == true && control?["page"] == "editor" && control?["recording_id"] == .null
+                   && control?["edit_blocker"] == .null && control?["start_recording_blocker"] == .null,
+                   "Idle editor reports clear preflight checks: \(status.json)")
+        for (key, work) in [("editor_operation", \StudioModel.editorUpdateWork),
+                            ("voiceover_in_progress", \StudioModel.voiceoverUpdateWork)] {
+            let task = UUID()
+            fixture.model[keyPath: work].insert(task)
+            let busy = try await fixture.succeed(bridge, "get_status", [:])
+            let reason = busy.structuredContent?["control"]?["edit_blocker"]
+            let refused = try await fixture.fail(bridge, "set_zoom_style", ["project_id": second.id.uuidString, "zoomScale": 2])
+            try expect(reason?["code"]?.stringValue == key && reason?["message"]?.stringValue == refused.text
+                       && busy.structuredContent?["control"]?["start_recording_blocker"] == reason,
+                       "Readiness and actual tool refusal must agree while \(key) is in progress")
+            try expect(fixture.model.activeProject?.id == first.id, "Refusing a call must keep the original editor open")
+            fixture.model[keyPath: work].remove(task)
+        }
         let listed = try await fixture.succeed(bridge, "list_projects", [:])
         try expect(listed.structuredContent?["total"] == 2, "list_projects")
         try expect(fixture.model.destination == .editor && fixture.model.activeProject?.id == first.id, "Reads never navigate")

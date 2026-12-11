@@ -1540,7 +1540,7 @@ public final class AIAssistantSession: ObservableObject {
         guard let app = context.app else { return nil }
         var recording = app.recordingPhase.label
         if app.recordingPhase == .recording, app.isRecordingPaused {
-            recording += " (paused by the user; paused time is not recorded and does not count toward a duration)"
+            recording += " (paused, recorded duration is frozen)"
         } else if let remaining = app.recordingRemaining {
             recording += " (stops by itself in \(AIToolSupport.seconds(remaining)) s)"
         }

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""End to end through the real pieces: this script is the MCP client (as
-Claude Code would be), the real focus-studio-mcp binary is the server it
+"""End to end through the real pieces: this script is the MCP client (using
+Codex's client name), the real focus-studio-mcp binary is the server it
 starts over stdio, and Focus Studio's real ControlServer, AutomationBridge
 and StudioModel answer on the control socket. The regression harness
 (Tests/FocusStudioAppRegression/MCPEndToEndRegression.swift) hosts the app
@@ -14,11 +14,14 @@ imported by a relative path, and receives out/e2e.mp4. The helper runs with
 FOCUS_STUDIO_CONTROL_SOCKET=SOCKET and FOCUS_STUDIO_MCP_NO_LAUNCH=1.
 
 Sequence: initialize, tools/list, get_status, import_video, get_project,
-add_zoom, update_settings, get_project, export_project (with progress),
+add_zoom, update_settings, trim_clip to a working copy, resolve_timeline_frame,
+capture_frame (with an inline image), export_project (with progress),
 rename_project, delete_project, list_projects, end of input. Prints one
 PASS line with the project id, which the host checks against the library.
 """
 import argparse
+import base64
+import json
 import os
 import sys
 import time
@@ -26,7 +29,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mcp_client import Failure, Helper, check, result_text  # noqa: E402
 
-CLIENT = {"name": "claude-code", "version": "2.1.0-e2e"}
+CLIENT = {"name": "codex-mcp-client", "version": "0.0.0-e2e"}
 
 
 def call(helper, name, arguments, token=None, timeout=120):
@@ -47,6 +50,38 @@ def progress_for(helper, token):
             if n.get("method") == "notifications/progress" and n["params"].get("progressToken") == token]
 
 
+def trim_and_preview(helper, project_id):
+    source, _ = call(helper, "get_timeline", {"project_id": project_id})
+    clip, = source["clips"]
+    edited, _ = call(helper, "trim_clip", {"project_id": project_id, "clip_id": clip["id"],
+                                           "source_start": 0.25, "source_end": 1.25})
+    copy_id = edited["project_id"]
+    check(edited["created_copy"] and edited["source_project_id"] == project_id and copy_id != project_id,
+          "the first video edit returns a separate project")
+    original, _ = call(helper, "get_timeline", {"project_id": project_id})
+    check(original == source, "trimming preserved the source timeline")
+    frame, _ = call(helper, "resolve_timeline_frame", {"project_id": copy_id, "frame_index": 12})
+    check(frame["frame_count"] == 24 and frame["frame_rate"] == 24 and frame["source_time_seconds"] == 0.75,
+          f"frame 12 resolves to the edited clip's source time: {frame}")
+    reply = helper.call("tools/call", {"name": "capture_frame", "arguments": {
+        "project_id": copy_id, "time": frame["time_seconds"], "exact_frame": True, "width": 640,
+    }}, timeout=60)
+    result = reply.get("result", {})
+    check(result.get("isError") is False, f"capture_frame: {result_text(reply)}")
+    # Image results put metadata in a JSON text block so Codex receives both
+    # the image and its frame receipt. Other tool calls use structuredContent.
+    blocks = result["content"]
+    check(blocks[-1].get("type") == "text", "the frame receipt follows the preview")
+    preview = json.loads(blocks[-1]["text"])
+    check(preview["project_id"] == copy_id and preview["frame_index"] == frame["frame_index"]
+          and preview["frame_matches_request"] and preview["width"] == 640, f"preview frame: {preview}")
+    images = [block for block in blocks if block.get("type") == "image"]
+    check(len(images) == 1 and images[0].get("mimeType") == "image/jpeg", "preview includes one inline JPEG")
+    jpeg = base64.b64decode(images[0]["data"], validate=True)
+    check(jpeg.startswith(b"\xff\xd8\xff") and jpeg.endswith(b"\xff\xd9"), "the inline JPEG is complete")
+    return copy_id
+
+
 def run(options):
     with open(options.fixture, encoding="utf-8") as file:
         names = [line.strip() for line in file if line.strip() and not line.startswith("#")]
@@ -63,6 +98,16 @@ def run(options):
     status, _ = call(helper, "get_status", {})
     check(status.get("library_count") == 0 and status.get("recording", {}).get("state") == "idle" and status.get("open_project_id") is None,
           f"get_status of an empty library: {status}")
+    for name, args in [
+        ("prepare_demo_page", {"url": "file:///unopenable"}),
+        ("pause_recording", {"recording_id": "00000000-0000-4000-8000-000000000001"}),
+        ("resume_recording", {"recording_id": "00000000-0000-4000-8000-000000000001"}),
+    ]:
+        reply = helper.call("tools/call", {"name": name, "arguments": args})
+        check(reply.get("result", {}).get("isError") is True and result_text(reply),
+              f"{name} must reject the inapplicable request")
+    status, _ = call(helper, "get_status", {})
+    check(status["recording"]["state"] == "idle", "failed requests leave recording idle")
 
     # A relative path resolves against the client's working directory.
     imported, text = call(helper, "import_video", {"path": "clip.mp4", "title": "E2E clip"}, token="import")
@@ -107,8 +152,9 @@ def run(options):
     reset, _ = call(helper, "get_project", {"project_id": project_id})
     check(reset["zooms"] == [first, second], "clearing the override restores both zooms to their initial settings")
 
+    copy_id = trim_and_preview(helper, project_id)
     started = time.monotonic()
-    exported, _ = call(helper, "export_project", {"project_id": project_id, "path": "out/e2e.mp4", "width": 1280}, token="export")
+    exported, _ = call(helper, "export_project", {"project_id": copy_id, "path": "out/e2e.mp4", "width": 1280}, token="export")
     output = os.path.join(os.path.realpath(options.cwd), "out", "e2e.mp4")
     check(os.path.realpath(exported.get("path", "")) == output, f"export_project writes into the working directory: {exported}")
     check(os.path.getsize(output) > 1000, f"the MP4 exists: {output}")
@@ -117,6 +163,8 @@ def run(options):
     values = [update["progress"] for update in progress_for(helper, "export")]
     check(len(values) >= 2 and all(a < b for a, b in zip(values, values[1:])), f"export progress increases: {values}")
     export_seconds = time.monotonic() - started
+    removed_copy, _ = call(helper, "delete_project", {"project_id": copy_id})
+    check(removed_copy["moved_to_trash"], "the edited copy went to the test Trash")
 
     renamed, _ = call(helper, "rename_project", {"project_id": project_id, "title": "E2E renamed"})
     check(renamed.get("title") == "E2E renamed", f"rename_project: {renamed}")
@@ -146,7 +194,7 @@ def main():
         print(f"mcp_e2e.py: FAIL: {error}", file=sys.stderr)
         sys.exit(1)
     print(f"mcp_e2e.py: PASS project {project_id} (initialize, tools/list, get_status, import_video by a relative path, get_project, "
-          f"timeline selection via get_project, update_zoom on the selected cue and restore, update_settings, export_project to out/e2e.mp4 in {export_seconds:.1f} s with {progress_count} progress "
+          f"selected zoom editing, update_settings, trim_clip to a separate project, exact inline frame preview, export_project to out/e2e.mp4 in {export_seconds:.1f} s with {progress_count} progress "
           f"notifications, rename_project, list_projects, delete_project to the Trash, exit at end of input)")
 
 

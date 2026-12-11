@@ -29,13 +29,17 @@ recording shows a countdown and a control bar. Focus Studio is the only writer o
   (`permissions.screen_recording`). Automatic zooms on clicks and typing also need Accessibility and Input
   Monitoring.
 
+A successful `get_status` confirms the current chat can call the app. When the result includes `control`, check `start_recording_blocker` or `edit_blocker` for a code and message before taking that action. A null blocker means the app can proceed to its ordinary source, project and permission checks. Settings › AI tools shows the client and time of the latest successful status check.
+
+Keep the `recording_id` returned by `start_recording`. If the server lists `pause_recording` and `resume_recording`, use them from the connection that started the take. Both calls are idempotent. Paused time is excluded from the take. After an interruption, check `get_status.control.owns_recording` and `paused_by`. If the person paused the take or the connection changed, let them resume from the recording controls.
+
 ## Tools
 
 | Group | Tools |
 | --- | --- |
 | Status and library | `get_status`, `list_projects`, `get_project`, `rename_project`, `delete_project` |
 | New projects from files | `import_video`, `create_screenshot_demo` |
-| Recording | `list_recording_sources`, `start_recording`, `capture_recording_frame`, `perform_recording_action`, `perform_recording_text`, `stop_recording`, `wait_for_recording` |
+| Recording | `prepare_demo_page`, `list_recording_sources`, `start_recording`, `pause_recording`, `resume_recording`, `capture_recording_frame`, `perform_recording_action`, `perform_recording_text`, `stop_recording`, `wait_for_recording` |
 | Editing (by `project_id`) | `analyze_demo_pacing`, `create_demo_cut`, `get_timeline`, `resolve_timeline_frame`, `split_clip`, `trim_clip`, `delete_clip`, `move_clip`, `set_transition`, `set_clip_audio`, `set_image_duration`, `undo_clip_edit`, `redo_clip_edit`, `update_zoom`, `add_zoom`, `remove_zoom`, `add_region_effect`, `update_region_effect`, `delete_region_effect`, `set_zoom_style`, `update_settings`, `set_chapters`, `set_background_image`, `set_background_music`, `set_sound_effects` |
 | Narration and audio | `list_speech_models`, `generate_voiceover`, `edit_voiceover`, `set_audio_mix` |
 | Shared media library | `list_global_media_assets`, `import_global_media_asset`, `add_global_media_to_project` |
@@ -176,7 +180,7 @@ recording tools for synchronized automated demos. There is no universal CUA even
 ### Record a window, edit, export into the working directory
 
 1. `get_status` - Screen Recording granted? Note `music_tracks` (ids and titles for `set_background_music`).
-2. `list_recording_sources` - pick a source id (or pass an app name, part of a window title, or `"display"`).
+2. For a requested website, call `prepare_demo_page` with its URL. Pass the returned `source.id` as `source` to `start_recording` and copy the entries in `recording_options` into its top-level arguments. Inspect the first live frame before acting. For an existing window or display, pick its ID from `list_recording_sources`. On older helpers, use `tools/list` to discover which entry points are available.
 3. Tell the person what you are about to record and that a 3-second countdown will appear. Then
    `start_recording` with `source`, and usually `duration` (1-600 s, counted from the first frame).
    Optional per-recording settings: `browser_content_only`, `system_audio`, `microphone`, `frame_rate`
@@ -257,7 +261,7 @@ recording tools for synchronized automated demos. There is no universal CUA even
 * A call still running about 200 seconds after it reached Focus Studio (a long export or assembly, a
   prompt the person has not answered yet) returns `{status: "running", job_id}` (with `activity` when it is
   waiting for the person): call `wait_for_job` until it returns the original call's result.
-* Results are English text plus `structuredContent`; read the structured fields rather than parsing text.
+* Read `structuredContent` for ordinary results. Frame captures return an inline image in `content` and put frame metadata in the final JSON text block. Older protocol versions also return structured data in a JSON text block.
 
 ## Etiquette
 

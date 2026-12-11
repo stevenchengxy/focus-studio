@@ -54,6 +54,8 @@ extension AIAssistantTests {
         let (context, app, _) = makeFakeApp(root: root)
         var external = context
         external.isExternal = true
+        let owner = UUID()
+        external.recordingControlConnectionID = owner
         // The recorder leaves sound off, so the person is asked; here they allow it.
         let consent = ConsentProbe(answer: .allowed)
         external.recordingAudioConsent = consent.handler
@@ -69,7 +71,9 @@ extension AIAssistantTests {
         check(data["duration"] == 30 && abs(stops.timeIntervalSince(started) - 30) < 1 && abs(started.timeIntervalSinceNow) < 5, "the automatic stop is 30 s after the real start: \(data)")
         check(result.text.contains("stops by itself once 30.0 s are recorded") && result.text.contains("paused time does not count") && result.text.contains("wait_for_recording") && result.text.contains("cancel")
               && result.text.contains("operate the recorded app yourself") && result.text.contains("bottom centre"), "the text says what happens next: \(result.text)")
-        check(app.attemptSettings.last == AIRecordingOptions(systemAudio: true, microphone: true, automaticZooms: false, browserContentOnly: false, frameRate: 30, duration: 30),
+        let expected = AIRecordingOptions(systemAudio: true, microphone: true, automaticZooms: false, browserContentOnly: false, frameRate: 30, duration: 30)
+        check(app.startedOptions.last?.recordingControlConnectionID == owner, "the app receives the MCP connection that initiated the take")
+        check(app.attemptSettings.last == expected,
               "the recording uses the call's options: \(app.attemptSettings)")
         check(app.recorderPreferences == preferences, "the recorder's own choices are untouched: \(app.recorderPreferences)")
         check(app.recordingSession?.duration == 30 && app.recordingSession?.outcome == nil && app.hasPendingAutomaticStop, "the attempt waits for its duration")
@@ -681,10 +685,10 @@ extension AIAssistantTests {
         let waited = try await WaitForRecordingTool(pollInterval: 0.01).run(arguments: ["timeout_seconds": 0], context: context, progress: { _ in })
         let data = try structured(waited, "wait_for_recording while paused")
         check(data["state"] == "recording" && data["paused"] == true && data["elapsed"] == 4 && data["remaining"] == 6
-              && waited.text.contains("paused by the person") && waited.text.contains("6.0 s of recording remain once they resume") && data["auto_stop_at"] == nil,
+              && waited.text.contains("Recording is paused") && waited.text.contains("6.0 s of recording remain after resuming") && data["auto_stop_at"] == nil,
               "a wait reports the pause: \(waited.text) \(data)")
         let summary = AIAssistantSession(context: context, completion: nil, tools: []).appSummary() ?? ""
-        check(summary.contains("Recording: recording (paused by the user"), "the in-app summary names the pause: \(summary)")
+        check(summary.contains("Recording: recording (paused, recorded duration is frozen"), "the in-app summary names the pause: \(summary)")
         app.isRecordingPaused = false
         let running = try structured(try await WaitForRecordingTool(pollInterval: 0.01).run(arguments: ["timeout_seconds": 0], context: context, progress: { _ in }), "wait_for_recording resumed")
         check(running["paused"] == false, "a resumed recording is not paused: \(running)")
