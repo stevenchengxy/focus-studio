@@ -74,3 +74,34 @@ struct CaptureRecordingFrameTool: AIAssistantTool {
         return AIToolResult(text: "Fresh full-window recording frame. Normalize observed x/y to this image width/height, without applying any crop. The observation is consumed by the next action.\n" + (String(data: try data.jsonData(), encoding: .utf8) ?? ""), attachments: [url], data: data)
     }
 }
+
+/// Both commands express a desired state, so a retry cannot toggle the recorder.
+struct RecordingPauseTool: AIAssistantTool {
+    let paused: Bool
+    var name: String { paused ? "pause_recording" : "resume_recording" }
+    var summary: String {
+        paused
+            ? "Pause this MCP connection's live recording. Paused time is excluded from the video, audio and recorded duration. The person can resume or finish from the control bar."
+            : "Resume the live recording paused by this MCP connection, using its original source and sound settings. A pause made by the person can be resumed from the control bar."
+    }
+    var parametersSchema: [String: Any] {
+        ["type": "object", "required": ["recording_id"], "properties": [
+            "recording_id": ["type": "string", "description": "The live recording_id returned by start_recording on this connection."]
+        ]]
+    }
+
+    func run(arguments raw: [String: Any], context: AIAssistantContext, progress: @escaping @Sendable (String) -> Void) async throws -> AIToolResult {
+        let args = AIToolArguments(raw)
+        guard let recordingID = UUID(uuidString: try args.requiredString("recording_id")) else {
+            throw AIToolError.invalidArgument("recording_id must be the UUID from start_recording.")
+        }
+        guard let connectionID = context.recordingControlConnectionID else {
+            throw AIToolError.failed("This call requires the MCP connection that started the recording.")
+        }
+        let app = try AIToolSupport.requireApp(context)
+        let data = try await AIToolSupport.appAction(context) {
+            try await app.setRecordingPaused(paused, recordingID: recordingID, connectionID: connectionID)
+        }
+        return AIToolResult(text: paused ? "Recording is paused." : "Recording is active.", data: data)
+    }
+}

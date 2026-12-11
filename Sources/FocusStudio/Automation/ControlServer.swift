@@ -89,6 +89,11 @@ final class ControlServer: ObservableObject {
     }
 
     @Published private(set) var state: State = .stopped
+    struct ConnectionCheck {
+        let client: String
+        let date: Date
+    }
+    @Published private(set) var lastSuccessfulCheck: ConnectionCheck?
 
     /// Nil when no usable socket path exists (``unavailableReason`` says why).
     let location: ControlSocketLocation?
@@ -379,16 +384,22 @@ final class ControlServer: ObservableObject {
         defer { ProcessInfo.processInfo.endActivity(napGuard) }
         let access = self.access
         let connection = session.access
-        return await bridge.call(
+        let outcome = await bridge.call(
             toolName: call.tool,
             arguments: call.arguments.mapValues(\.jsonObject),
             workingDirectory: workingDirectory,
             clientName: clientName,
             programName: identity?.programName,
+            recordingControlConnectionID: session.id,
             arrivedAt: arrivedAt,
             progress: progress,
             stillAllowed: { access.refusalNow(identity: identity, connection: connection, tool: call.tool, client: clientName) }
         )
+        if call.tool == "get_status", case let .result(result) = outcome,
+           !result.isError, result.structuredContent?["app"] != nil {
+            lastSuccessfulCheck = ConnectionCheck(client: clientName, date: Date())
+        }
+        return outcome
     }
 
     private static func controlError(_ error: Error) -> ControlError {

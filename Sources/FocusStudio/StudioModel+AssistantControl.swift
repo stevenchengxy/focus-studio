@@ -207,6 +207,7 @@ extension StudioModel: AppControlling {
             target: target,
             settings: recorderSettings.applying(options),
             duration: options.duration,
+            recordingControlConnectionID: options.recordingControlConnectionID,
             allowUnavailableTracking: true
         )
         guard let id, destination == .countdown else {

@@ -1661,3 +1661,6 @@
 "Focus Studio is ready." = "Focus Studio 已就绪。";
 "Application details" = "应用详情";
 "Opening Focus Studio…" = "正在打开 Focus Studio…";
+"MCP registered." = "MCP 已注册。";
+"Last successful check: %@ · %@" = "最近验证成功：%@ · %@";
+"In a new chat, ask the AI to call Focus Studio’s get_status." = "在新会话中，让 AI 调用 Focus Studio 的 get_status 检查连接。";

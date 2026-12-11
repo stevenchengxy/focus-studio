@@ -19,6 +19,15 @@ extension AIAssistantTests {
         check(result.text.contains("not started") && app.startedSourceIDs.isEmpty, "preparation cannot silently start a recording")
         _ = try await tool.run(arguments: ["url": "https://finlyze.ai/dashboard", "browser": "safari"], context: context, progress: { _ in })
         check(app.demoPageCalls.last?.1 == .safari, "explicit browser choice is preserved")
+        var external = context
+        external.isExternal = true
+        guard let externalTool = MCPToolCatalog.v1.tool(named: "prepare_demo_page")?.tool else {
+            fatalError("website preparation must be available over MCP")
+        }
+        let prepared = try await externalTool.run(arguments: ["url": "http://localhost:3000/demo", "browser": "chrome"], context: external, progress: { _ in })
+        check(prepared.data?["source"]?["id"] == "win-1" && prepared.data?["recording_options"]?["microphone"] == false
+              && prepared.text.contains("start_recording") && !prepared.text.contains("run_demo_task") && app.startedSourceIDs.isEmpty,
+              "external callers get the exact source and a usable next tool with capture still idle")
         let before = app.demoPageCalls.count
         for value in ["", "file:///etc/passwd", "javascript:alert(1)", "ftp://example.com", "https://", "https://user:secret@example.com", "https://example.com:70000", "https://bad host.com", "https://example.com/\nnew"] {
             await expectToolError("invalid demo URL \(value)", {

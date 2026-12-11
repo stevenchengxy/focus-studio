@@ -4,9 +4,9 @@ import Foundation
 
 /// Whether macOS lets Focus Studio use the microphone
 /// (`AVCaptureDevice.authorizationStatus(for: .audio)`).
-enum MicrophoneAuthorization: Equatable, Sendable {
+enum MicrophoneAuthorization: String, Sendable {
     /// macOS has never asked the person.
-    case notDetermined
+    case notDetermined = "not_determined"
     case authorized
     /// The person turned it off (System Settings › Privacy & Security ›
     /// Microphone, or Don't Allow when macOS asked).

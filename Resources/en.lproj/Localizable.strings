@@ -1662,3 +1662,6 @@
 "Focus Studio is ready." = "Focus Studio is ready.";
 "Application details" = "Application details";
 "Opening Focus Studio…" = "Opening Focus Studio…";
+"MCP registered." = "MCP registered.";
+"Last successful check: %@ · %@" = "Last successful check: %@ · %@";
+"In a new chat, ask the AI to call Focus Studio’s get_status." = "In a new chat, ask the AI to call Focus Studio’s get_status.";

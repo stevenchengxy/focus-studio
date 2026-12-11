@@ -142,6 +142,8 @@ public struct AIRecordingOptions: Equatable, Sendable {
     public var systemAudio: Bool?
     public var microphone: Bool?
     public var automaticZooms: Bool?
+    /// Set from the external transport, never from tool arguments.
+    public var recordingControlConnectionID: UUID?
     /// Exclusive tracked action source for this take; nil keeps manual recording.
     public var interactionMode: String?
     public var browserContentOnly: Bool?
@@ -293,8 +295,7 @@ public struct AIRecordingSession: Equatable, Sendable {
     /// Nil while the attempt is counting down, recording or being saved.
     public var outcome: AIRecordingOutcome?
     public var endedAt: Date?
-    /// The person paused the recording from its control bar: nothing is
-    /// recorded, and a duration waits for the resume.
+    /// A pause stops recording and suspends the duration clock.
     public var isPaused: Bool
     /// Seconds spent paused since `startedAt`, which the recording and its
     /// duration leave out.
@@ -436,14 +437,14 @@ public protocol AppControlling: AnyObject, Sendable {
     /// ``stopRecording()`` for either assistant: a saved take opens in front.
     /// The external flag identifies the caller without changing this behavior.
     func stopRecording(external: Bool) async
+    func setRecordingPaused(_ paused: Bool, recordingID: UUID, connectionID: UUID) async throws -> AIJSONValue
     /// Cancels attempt `id` (its countdown, its capture start or the
     /// recording) and keeps nothing, as the Cancel buttons do. Does nothing
     /// once that attempt has ended or while a stop is saving it.
     func discardRecording(id: UUID) async
     /// The latest recording attempt, live or ended; nil before the first.
     var recordingSession: AIRecordingSession? { get }
-    /// Whether the person paused the recording from its control bar (the
-    /// phase stays `.recording`: stop_recording and Cancel still work).
+    /// Whether capture is paused. The recording can still be stopped or cancelled.
     var isRecordingPaused: Bool { get }
     /// Seconds recorded so far, paused time left out, while `.recording`;
     /// nil otherwise.
@@ -469,6 +470,8 @@ public protocol AppControlling: AnyObject, Sendable {
     var bundledMusicTracks: [AIMusicTrack] { get }
     /// Screen Recording, Accessibility and Input Monitoring, without prompting.
     var permissionStatus: AIPermissionStatus { get }
+    /// Non-prompting readiness from the same guards the external bridge uses.
+    func externalControlStatus(permissions: AIPermissionStatus, connectionID: UUID?) -> AIJSONValue?
 
     // Library changes an external client may make. Each goes through the
     // app's own action and throws the reason it could not, the app's own
@@ -519,6 +522,7 @@ public protocol AppControlling: AnyObject, Sendable {
 }
 
 extension AppControlling {
+    public func externalControlStatus(permissions: AIPermissionStatus, connectionID: UUID?) -> AIJSONValue? { nil }
     public var selectedEditorZoomID: UUID? { nil }
 
     public func discardImportedVoiceovers(_ clips: [VoiceoverClip], projectID: UUID) async {}
@@ -567,6 +571,10 @@ extension AppControlling {
     }
     public func performRecordingText(recordingID: UUID, actionID: String, observationID: UUID, text: String) async throws -> AIJSONValue {
         throw AIToolError.failed("Recorded text entry is unavailable in this app.")
+    }
+
+    public func setRecordingPaused(_ paused: Bool, recordingID: UUID, connectionID: UUID) async throws -> AIJSONValue {
+        throw AIToolError.failed("This app does not support MCP pause control.")
     }
 
     /// An app without a pause (test fakes) never reports one.
@@ -844,6 +852,7 @@ struct StartRecordingTool: AIAssistantTool {
         let arguments = AIToolArguments(raw)
         let query = try arguments.requiredString("source")
         var options = AIRecordingOptions()
+        options.recordingControlConnectionID = context.recordingControlConnectionID
         if arguments.has("interaction_mode") {
             guard let mode = arguments.string("interaction_mode"), ["manual", "codex"].contains(mode) else {
                 throw AIToolError.invalidArgument("interaction_mode must be manual or codex.")
@@ -1193,6 +1202,9 @@ struct StartRecordingTool: AIAssistantTool {
         if let exact = sources.first(where: { $0.id.caseInsensitiveCompare(trimmed) == .orderedSame }) { return exact }
 
         let lowercased = trimmed.lowercased()
+        if lowercased.wholeMatch(of: #/(?:window|display)-[0-9]+/#) != nil {
+            throw AIToolError.invalidArgument("Source ID \"\(trimmed)\" is no longer available. Use list_recording_sources to choose a current source.")
+        }
         // "display" is the main display and "display 2" the next one, whatever
         // order the system listed them in.
         let displays = AIRecordingSource.orderedDisplays(sources)
@@ -1312,7 +1324,7 @@ struct StopRecordingTool: AIAssistantTool {
 /// well inside client tool timeouts, and cancelling it never touches the recording.
 struct WaitForRecordingTool: AIAssistantTool {
     let name = "wait_for_recording"
-    let summary = "Wait until the current recording ends — the user clicks Finish or Cancel, its duration runs out, or stop_recording is called — and its project is saved and open in the editor; returns the new project's id and duration, or that it was cancelled. Waits at most timeout_seconds (default 120, at most 240), then reports that it is still recording (and whether the user paused it): call it again."
+    let summary = "Wait until the current recording ends — the user clicks Finish or Cancel, its duration runs out, or stop_recording is called — and its project is saved and open in the editor; returns the new project's id and duration, or that it was cancelled. Waits at most timeout_seconds (default 120, at most 240), then reports that it is still recording (and whether capture is paused): call it again."
 
     static let defaultTimeout: TimeInterval = 120
     /// Well inside Codex's 300-second tool timeout.
@@ -1425,14 +1437,14 @@ struct WaitForRecordingTool: AIAssistantTool {
         switch phase {
         case .countdown: text = "The recording is still counting down"
         case .stopping: text = "The recording is still being saved"
-        default: text = paused ? "Still recording, paused by the person," : "Still recording"
+        default: text = paused ? "Recording is paused" : "Still recording"
         }
         text += " after waiting \(AIToolSupport.seconds(waited)) s"
         var details: [String] = []
         if let elapsed { details.append("\(AIToolSupport.seconds(elapsed)) s recorded so far") }
         if let remaining {
             details.append(paused
-                ? "\(AIToolSupport.seconds(remaining)) s of recording remain once they resume; paused time does not count"
+                ? "\(AIToolSupport.seconds(remaining)) s of recording remain after resuming"
                 : "it stops by itself in \(AIToolSupport.seconds(remaining)) s")
         }
         if !details.isEmpty { text += " (\(details.joined(separator: "; ")))" }

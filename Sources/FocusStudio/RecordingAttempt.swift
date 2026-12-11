@@ -63,6 +63,8 @@ struct RecordingAttempt: Equatable {
     /// The AI tool whose call started this recording (the control bar names
     /// it from the countdown on); nil for the person's own recordings.
     var requester: String?
+    var recordingControlConnectionID: UUID?
+    var pausedByAutomation = false
     /// The first frame's time on the uptime clock: the recording's real
     /// start, after the countdown and the capture start. Nil until then.
     var startUptime: TimeInterval?

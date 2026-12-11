@@ -99,6 +99,7 @@ final class AutomationBridge {
         workingDirectory: URL?,
         clientName: String?,
         programName: String? = nil,
+        recordingControlConnectionID: UUID? = nil,
         arrivedAt: Date? = nil,
         progress: AIToolProgressHandler?,
         stillAllowed: (@MainActor () -> String?)? = nil
@@ -143,6 +144,7 @@ final class AutomationBridge {
             var context = prepared.context
             context.numericProgress = report
             context.recordingAudioConsent = consent
+            context.recordingControlConnectionID = recordingControlConnectionID
             context.microphoneAccess = microphone
             context.confirmSpeechGeneration = speechConsent
             do {

@@ -68,6 +68,9 @@ struct PrepareDemoPageTool: AIAssistantTool {
         } else { browser = .automatic }
         let app = try AIToolSupport.requireApp(context)
         let page = try await AIToolSupport.appAction(context) { try await app.prepareDemoPage(url: url, browser: browser) }
+        if context.isExternal {
+            return AIToolResult(text: "Opened \(page.url.absoluteString) in \(page.browserName). To record this window, call start_recording with source \(page.source.id), the returned recording_options, and the intended duration. Inspect a fresh capture_recording_frame before interacting.", data: page.data)
+        }
         return AIToolResult(text: "Opened \(page.url.absoluteString) in \(page.browserName). Prepared visible source: \(page.source.displayName) (\(page.source.id)). Recording has not started. Next call run_demo_task with source_id \(page.source.id) and the user's goal to show one task review. The session checks the page before recording and owns its bounded recording and automatic save. Do not use raw start_recording. This receipt is not evidence of page content.", data: page.data)
     }
 }

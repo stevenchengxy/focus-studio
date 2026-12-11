@@ -1419,6 +1419,19 @@ struct AIAssistantTests {
 
         // start_recording selects, applies options and waits for the recording state.
         let start = StartRecordingTool(startTimeout: 2)
+        // Another window can have the missing native ID in its title.
+        app.sources.append(AIRecordingSource(id: "window-42", kind: .window, appName: "Notes", title: "window-123 display-123", width: 800, height: 600))
+        check(resolved(" WINDOW-42 ") == "window-42", "available native IDs match exactly")
+        for stale in ["window-123", "DISPLAY-123"] {
+            await expectToolError("missing native ID must not select a different source", {
+                _ = try await start.run(arguments: ["source": stale], context: context, progress: { _ in })
+            }) {
+                if case let .invalidArgument(message) = $0 { return message.contains(stale) && message.contains("list_recording_sources") }
+                return false
+            }
+        }
+        check(app.startedSourceIDs.isEmpty, "stale native IDs cannot start capture")
+        app.sources.removeLast()
         let started = try await start.run(arguments: ["source": "Safari", "system_audio": true, "frame_rate": 60, "automatic_zooms": "false"], context: context, progress: { _ in })
         check(app.startedSourceIDs == ["win-1"], "the resolved source was started: \(app.startedSourceIDs)")
         let options = app.startedOptions.last!

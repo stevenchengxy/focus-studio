@@ -21,6 +21,16 @@ extension StudioModel {
         /// The busy overlay shows this message.
         case busy(String)
 
+        var code: String {
+            switch self {
+            case .recording: return "recording_in_progress"
+            case .managingProjects: return "library_operation"
+            case .codexPlan: return "director_plan"
+            case .editorExport: return "editor_export"
+            case .busy: return "app_busy"
+            }
+        }
+
         /// For an external client, in English, with what to do next.
         var clientMessage: String {
             switch self {
@@ -77,17 +87,55 @@ extension StudioModel {
     /// they chose, on the recorder). Checked for every call that navigates,
     /// the recording tools included. Kept out of automationBlocker, which the
     /// app's own Import video and Animate screenshot also check.
-    var automationNavigationRefusal: String? {
+    private var navigationBlocker: (code: String, message: String)? {
         if isAssistantRunning {
-            return "Focus Studio's own assistant is working on a request in the app. Try again when it finishes."
+            return ("assistant_running", "Focus Studio's own assistant is working on a request in the app. Try again when it finishes.")
         }
-        if isExportingFromEditor { return AutomationBlocker.editorExport.clientMessage }
+        if isExportingFromEditor {
+            return (AutomationBlocker.editorExport.code, AutomationBlocker.editorExport.clientMessage)
+        }
+        if isVoiceoverInProgress {
+            return ("voiceover_in_progress", "Finish the voiceover recording or apply or discard its pending changes before continuing.")
+        }
+        if isEditorOperationInProgress {
+            return ("editor_operation", "Wait for the current editor operation to finish before continuing.")
+        }
         if NSApp?.modalWindow != nil {
-            return "Focus Studio is showing a dialog, such as a save or open panel. Try again when the person has closed it."
+            return ("modal_dialog", "Focus Studio is showing a dialog, such as a save or open panel. Try again when the person has closed it.")
         }
-        if isSelectingArea { return Self.drawingAreaRefusal }
-        if isWaitingForMicrophoneAccess { return Self.waitingForMicrophoneRefusal }
+        if isSelectingArea { return ("selecting_area", Self.drawingAreaRefusal) }
+        if isWaitingForMicrophoneAccess { return ("microphone_prompt", Self.waitingForMicrophoneRefusal) }
         return nil
+    }
+
+    var automationNavigationRefusal: String? { navigationBlocker?.message }
+
+    func externalControlStatus(permissions: AIPermissionStatus, connectionID: UUID?) -> AIJSONValue? {
+        let blocker = navigationBlocker ?? automationBlocker.map { (code: $0.code, message: $0.clientMessage) }
+        let editing: AIJSONValue = blocker.map { ["code": AIJSONValue($0.code), "message": AIJSONValue($0.message)] } ?? .null
+        let recording: AIJSONValue
+        if editing == .null && !permissions.screenRecording {
+            recording = ["code": "screen_recording_permission",
+                         "message": "Grant Focus Studio Screen Recording access in System Settings, then relaunch it."]
+        } else {
+            recording = editing
+        }
+        let attempt = currentRecording.flatMap { $0.outcome == nil ? $0 : nil }
+        // Recording observations and input tools accept the recording ID. Only
+        // the connection that started this take should discover it via status.
+        let ownedAttempt = attempt.flatMap { connectionID != nil && $0.recordingControlConnectionID == connectionID ? $0 : nil }
+        return [
+            "connected": true,
+            "page": AIJSONValue(destination.rawValue),
+            "edit_blocker": editing,
+            "start_recording_blocker": recording,
+            "microphone_authorization": AIJSONValue(microphoneAccess.authorization.rawValue),
+            "recording_id": ownedAttempt.map { AIJSONValue($0.id.uuidString) } ?? .null,
+            "source_id": ownedAttempt.map { AIJSONValue($0.target.id) } ?? .null,
+            "interaction_mode": attempt.map { AIJSONValue($0.settings.interactionMode) } ?? .null,
+            "owns_recording": AIJSONValue(ownedAttempt != nil),
+            "paused_by": attempt.flatMap { $0.isPaused ? AIJSONValue($0.pausedByAutomation ? "automation" : "person") : nil } ?? .null,
+        ]
     }
 
     /// For a call that arrives while the person draws a recording area.

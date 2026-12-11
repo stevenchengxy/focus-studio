@@ -219,6 +219,8 @@ public struct AIAssistantContext: Sendable {
     /// tests pass their own). Only external calls ask; with none set, such a
     /// call is refused rather than recording sound unasked.
     public var recordingAudioConsent: AIRecordingAudioConsentHandler?
+    /// Assigned by the control socket for the duration of its authenticated connection.
+    public var recordingControlConnectionID: UUID?
     /// Makes sure macOS has decided about Focus Studio's microphone access
     /// before start_recording counts down to a recording that captures the
     /// microphone (the app asks macOS then, not while the recording runs).

@@ -67,9 +67,18 @@ struct AutomationSettingsView: View {
     private var serverState: some View {
         switch server.state {
         case .listening:
-            Label("Ready for AI tools.", systemImage: "checkmark.circle")
-                .font(.system(size: 11))
-                .foregroundStyle(StudioTheme.secondaryText)
+            if let check = server.lastSuccessfulCheck {
+                Label {
+                    Text(verbatim: L10n.format("Last successful check: %@ · %@", check.client,
+                                               check.date.formatted(date: .abbreviated, time: .shortened)))
+                } icon: {
+                    Image(systemName: "checkmark.circle.fill")
+                }
+                .font(.system(size: 11)).foregroundStyle(StudioTheme.secondaryText)
+            } else {
+                Label("Ready for AI tools.", systemImage: "checkmark.circle")
+                    .font(.system(size: 11)).foregroundStyle(StudioTheme.secondaryText)
+            }
         case .waitingForOtherInstance:
             Label("Another copy of Focus Studio is serving AI tools.", systemImage: "hourglass")
                 .font(.system(size: 11))
@@ -221,10 +230,9 @@ struct AutomationSettingsView: View {
                     .disabled(isBusy || connector.isLocating || connector.helperWarning != nil)
             }
             if case .connected = status.state, isReadyToControl {
-                Text(LocalizedStringKey(kind == .codex
-                    ? "Start a new Codex session to use Focus Studio."
-                    : "Start a new Claude Code session to use Focus Studio."))
+                Text("In a new chat, ask the AI to call Focus Studio’s get_status.")
                     .font(.system(size: 11)).foregroundStyle(StudioTheme.secondaryText)
+                    .textSelection(.enabled)
             } else if let note = status.note {
                 Text(LocalizedStringKey(note)).font(.system(size: 11)).foregroundStyle(StudioTheme.secondaryText)
             }
@@ -277,7 +285,7 @@ struct AutomationSettingsView: View {
         case .notConnected:
             Text("Not connected.")
         case .connected:
-            Text(isReadyToControl ? "MCP ready." : "MCP registered; Focus Studio is not accepting calls.")
+            Text(isReadyToControl ? "MCP registered." : "MCP registered; Focus Studio is not accepting calls.")
         case let .connectedElsewhere(registration):
             Text("Connected to another copy: \(registration.command)")
         case let .failed(message):
@@ -295,8 +303,7 @@ struct AutomationSettingsView: View {
     private func connectButton(_ kind: MCPClientKind, state: MCPClientConnectionState) -> some View {
         switch state {
         case .connected:
-            Button("Connected") {}
-                .disabled(true)
+            EmptyView()
         case .connectedElsewhere:
             Button("Update") { connect(kind) }
                 .buttonStyle(PrimaryButtonStyle())

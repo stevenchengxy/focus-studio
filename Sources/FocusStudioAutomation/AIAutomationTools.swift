@@ -72,7 +72,7 @@ public struct GetProjectTool: AIAssistantTool {
 /// open project, the library size, permissions and the bundled music.
 public struct GetStatusTool: AIAssistantTool {
     public let name = "get_status"
-    public let summary = "Report Focus Studio's state: version, whether it is counting down or recording (for how long, whether the person paused it, and when it stops by itself), which project is open in the editor, how many projects the library has, which permissions are granted (Screen Recording, Accessibility, Input Monitoring) and the bundled music tracks and background image IDs."
+    public let summary = "Report Focus Studio's state: version, whether it is counting down or recording (for how long, whether it is paused, and when it stops by itself), which project is open in the editor, how many projects the library has, which permissions are granted (Screen Recording, Accessibility, Input Monitoring) and the bundled music tracks and background image IDs."
 
     public init() {}
 
@@ -86,9 +86,11 @@ public struct GetStatusTool: AIAssistantTool {
         progress: @escaping @Sendable (String) -> Void
     ) async throws -> AIToolResult {
         let app = try AIToolSupport.requireApp(context)
-        let (phase, elapsed, remaining, paused, openID, projectCount, permissions, tracks) = await MainActor.run {
-            (app.recordingPhase, app.recordingElapsed, app.recordingRemaining, app.recordingPhase == .recording && app.isRecordingPaused,
-             app.openProjectID, app.projectSummaries.count, app.permissionStatus, app.bundledMusicTracks)
+        let (phase, elapsed, remaining, paused, openID, projectCount, permissions, tracks, control) = await MainActor.run {
+            let permissions = app.permissionStatus
+            let control = context.isExternal ? app.externalControlStatus(permissions: permissions, connectionID: context.recordingControlConnectionID) : nil
+            return (app.recordingPhase, app.recordingElapsed, app.recordingRemaining, app.recordingPhase == .recording && app.isRecordingPaused,
+                    app.openProjectID, app.projectSummaries.count, permissions, app.bundledMusicTracks, control)
         }
         let info = Bundle.main.infoDictionary
         let version = info?["CFBundleShortVersionString"] as? String
@@ -98,14 +100,15 @@ public struct GetStatusTool: AIAssistantTool {
         var recording = "Recording: \(phase.label)"
         if phase == .recording, let elapsed { recording += " for \(AIToolSupport.seconds(elapsed)) s" }
         if paused {
-            recording += ", paused by the person (paused time is not recorded"
-            if let remaining { recording += "; \(AIToolSupport.seconds(remaining)) s of recording remain once they resume" }
+            recording += ", paused (paused time is not recorded"
+            if let remaining { recording += "; \(AIToolSupport.seconds(remaining)) s of recording remain after resume" }
             recording += ")"
         } else if phase == .recording, let remaining {
             recording += " (it stops by itself in \(AIToolSupport.seconds(remaining)) s)"
         }
         lines.append(recording)
-        lines.append(openID.map { "Editor: project \($0.uuidString) is open" } ?? "Editor: closed (library showing)")
+        lines.append(openID.map { "Editor: project \($0.uuidString) is open" } ?? "Editor: closed")
+        if let blocker = control?["edit_blocker"]?["message"]?.stringValue { lines.append(blocker) }
         lines.append("Library: \(projectCount) projects")
         func granted(_ value: Bool) -> String { value ? "granted" : "missing" }
         lines.append("Permissions: Screen Recording \(granted(permissions.screenRecording)), Accessibility \(granted(permissions.accessibility)), Input Monitoring \(granted(permissions.inputMonitoring))")
@@ -123,7 +126,7 @@ public struct GetStatusTool: AIAssistantTool {
 
         var failure = AIJSONValue.null
         if case let .failed(message) = phase { failure = AIJSONValue(message) }
-        let data: AIJSONValue = [
+        var data: [String: AIJSONValue] = [
             "app": [
                 "name": "Focus Studio",
                 "version": version.map { AIJSONValue($0) } ?? .null,
@@ -137,7 +140,7 @@ public struct GetStatusTool: AIAssistantTool {
                 // Seconds of recording left before a duration stops it; it
                 // does not count down while paused.
                 "remaining": phase == .recording ? remaining.map { AIJSONValue.rounded($0, places: 1) } ?? .null : .null,
-                // The person paused the recording from its control bar.
+                // A pause from the control bar or the recording's MCP connection.
                 "paused": AIJSONValue(paused),
                 "error": failure,
             ],
@@ -159,6 +162,7 @@ public struct GetStatusTool: AIAssistantTool {
                 ]
             }),
         ]
-        return AIToolResult(text: lines.joined(separator: "\n"), data: data)
+        data["control"] = control
+        return AIToolResult(text: lines.joined(separator: "\n"), data: .object(data))
     }
 }
