@@ -1665,3 +1665,12 @@
 "MCP registered." = "MCP registered.";
 "Last successful check: %@ · %@" = "Last successful check: %@ · %@";
 "In a new chat, ask the AI to call Focus Studio’s get_status." = "In a new chat, ask the AI to call Focus Studio’s get_status.";
+"Zoom timing" = "Zoom timing";
+"This zoom" = "This zoom";
+"Exact timing" = "Exact timing";
+"Hold" = "Hold";
+"Enable project follow" = "Enable project follow";
+"Adjust this zoom only. Select Project to restore its default." = "Adjust this zoom only. Select Project to restore its default.";
+"Drag to preview this zoom." = "Drag to preview this zoom.";
+"Preview zoom" = "Preview zoom";
+"Frame unavailable. Seek again to retry." = "Frame unavailable. Seek again to retry.";

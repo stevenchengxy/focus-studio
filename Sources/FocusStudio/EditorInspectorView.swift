@@ -138,13 +138,18 @@ struct EditorInspectorView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: tool == .zoom ? 12 : 18) {
                 HStack {
                     Image(systemName: tool.icon)
                         .foregroundStyle(StudioTheme.purple)
                     Text(LocalizedStringKey(tool.title))
                         .font(.system(size: 15, weight: .semibold))
                     Spacer()
+                    if tool == .zoom, let index = selectedZoomIndex {
+                        Text(LocalizedStringKey(project.zoomSegments[index].kind == .automatic ? "Automatic cue" : "Manually edited"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(StudioTheme.secondaryText)
+                    }
                 }
 
                 Divider().overlay(StudioTheme.line)
@@ -156,13 +161,14 @@ struct EditorInspectorView: View {
                     if !project.zoomSegments.isEmpty {
                         Picker("Selected zoom", selection: $selectedZoomID) {
                             Text("Select a zoom").tag(Optional<UUID>.none)
-                            ForEach(project.zoomSegments) { segment in
-                                let number = (project.zoomSegments.firstIndex { $0.id == segment.id } ?? 0) + 1
+                            ForEach(Array(project.zoomSegments.enumerated()), id: \.element.id) { offset, segment in
+                                let number = offset + 1
                                 Text("Zoom \(number) · \(segment.start, specifier: "%.2f")–\(segment.end, specifier: "%.2f")s")
                                     .tag(Optional(segment.id))
                             }
                         }
-                        .font(.system(size: 11))
+                        .labelsHidden()
+                        .frame(maxWidth: .infinity)
                         .accessibilityIdentifier("editor.selectedZoom")
                     }
                     zoomInspector
@@ -185,6 +191,8 @@ struct EditorInspectorView: View {
                 }
             }
             .padding(18)
+            .animation(reduceMotion ? nil : StudioMotion.hover,
+                       value: tool == .zoom ? selectedZoomIndex.map { project.zoomSegments[$0].isInstant } : nil)
         }
         .background(StudioTheme.panel)
         .onAppear(perform: syncVideoDrafts)
@@ -222,93 +230,101 @@ struct EditorInspectorView: View {
                 }
             )
             let timing = ZoomTiming.resolve(zoom.wrappedValue, settings: project.settings)
-            InspectorSection("Zoom type") {
-                HStack {
-                    Text("Zoom \(index + 1)")
-                        .font(.system(size: 11, weight: .semibold))
-                    Spacer()
-                    Text(LocalizedStringKey(zoom.wrappedValue.kind == .automatic ? "Automatic cue" : "Manually edited"))
-                        .font(.system(size: 10))
-                        .foregroundStyle(StudioTheme.secondaryText)
-                }
-            }
             InspectorSection("Camera move") {
-                Picker("Motion preset", selection: zoom.motionPreset) {
-                    ForEach(ZoomMotionPreset.allCases, id: \.self) { preset in
-                        Text(LocalizedStringKey(preset.displayTitle)).tag(preset)
+                HStack {
+                    Toggle("Enabled", isOn: zoom.isEnabled)
+                        .toggleStyle(.switch)
+                    Spacer()
+                    Toggle("Instant animation", isOn: zoom.isInstant)
+                }
+                .font(.system(size: 11))
+                .controlSize(.small)
+                if !selected.isInstant {
+                    Picker("Motion preset", selection: zoom.motionPreset) {
+                        ForEach(ZoomMotionPreset.allCases, id: \.self) { preset in
+                            Text(LocalizedStringKey(preset.displayTitle)).tag(preset)
+                        }
                     }
+                    .controlSize(.small)
+                    .accessibilityIdentifier("editor.zoomMotionPreset")
+                    .help(LocalizedStringKey(selected.motionPreset.displayDescription))
                 }
-                .disabled(zoom.wrappedValue.isInstant)
-                .accessibilityIdentifier("editor.zoomMotionPreset")
-                .help(LocalizedStringKey(zoom.wrappedValue.motionPreset.displayDescription))
-                if zoom.wrappedValue.isInstant {
-                    Text("Turn off Instant animation to use a camera move.")
-                        .font(.system(size: 10))
-                        .foregroundStyle(StudioTheme.secondaryText)
-                }
+                LabeledSlider(value: zoom.scale, range: 1.1...3, label: "Scale", suffix: "×", decimals: 2)
+                Divider()
                 segmentFollowSpeedControl(selected)
             }
-            InspectorSection("Scale") {
-                LabeledSlider(value: zoom.scale, range: 1.1...3, suffix: "×", decimals: 2)
-            }
-            InspectorSection("Timing") {
-                NumberField(title: "Start", value: segmentTimingBinding(zoom, value: \.start, edit: ZoomTimingEdit.start), range: 0...max(0, project.duration), suffix: "s")
-                NumberField(title: "End", value: segmentTimingBinding(zoom, value: \.end, edit: ZoomTimingEdit.end), range: 0...max(0, project.duration), suffix: "s")
-                NumberField(title: "Total duration", value: segmentTimingBinding(zoom, value: \.duration, edit: ZoomTimingEdit.duration), range: 0...max(0, project.duration), suffix: "s")
-                NumberField(title: "Hold at full zoom", value: segmentTimingBinding(zoom, value: \.hold, edit: ZoomTimingEdit.hold), range: 0...max(0, project.duration), suffix: "s")
-                NumberField(title: "Zoom in ends", value: segmentTimingBinding(zoom, value: \.fullZoomStart, edit: ZoomTimingEdit.fullZoomAt), range: 0...max(0, project.duration), suffix: "s")
-                    .help("Timeline position. Moving this boundary keeps the clip's start and end fixed.")
-                NumberField(title: "Zoom out starts", value: segmentTimingBinding(zoom, value: \.zoomOutStart, edit: ZoomTimingEdit.zoomOutAt), range: 0...max(0, project.duration), suffix: "s")
-                    .help("Timeline position. Moving this boundary keeps the clip's start and end fixed.")
-                Toggle("Instant animation", isOn: zoom.isInstant)
-                    .font(.system(size: 11))
-                Toggle("Enabled", isOn: zoom.isEnabled)
-                    .font(.system(size: 11))
-            }
-            .id(selected.id)
-            InspectorSection("Speed for this zoom") {
-                Picker("Project curve", selection: $project.settings.screenAnimation) {
-                    ForEach(ScreenAnimationStyle.allCases, id: \.self) { style in
-                        Text(LocalizedStringKey(style.title)).tag(style)
+            if !selected.isInstant {
+                InspectorSection("Zoom timing") {
+                    ZoomTimingGraph(timing: timing, style: project.settings.screenAnimation,
+                                    clock: playbackClock, currentTime: $currentTime)
+                    HStack(spacing: 5) {
+                        ForEach(ZoomPace.allCases, id: \.self) { pace in
+                            let active = pace.matches(timing)
+                            Button {
+                                guard !active else { return }
+                                zoom.wrappedValue = pace.apply(to: zoom.wrappedValue, in: project)
+                            } label: {
+                                Text(LocalizedStringKey(pace.rawValue))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(active ? Color.white : StudioTheme.text)
+                                    .frame(maxWidth: .infinity, minHeight: 23)
+                                    .background(active ? StudioTheme.purpleTrackEnd : StudioTheme.controlFill,
+                                                in: RoundedRectangle(cornerRadius: 6))
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(active ? .isSelected : [])
+                        }
+                        Button {
+                            zoom.wrappedValue = ZoomTiming.applying(.resetTransitions, to: zoom.wrappedValue,
+                                projectDuration: TimelineMath.zoomTimingLimit(for: zoom.wrappedValue, in: project),
+                                settings: project.settings)
+                        } label: {
+                            Image(systemName: "arrow.counterclockwise")
+                        }
+                        .accessibilityLabel(Text("Use project speeds"))
+                        .help("Use project speeds")
                     }
+                    .controlSize(.small)
+                    NumberField(title: "Zoom in", value: segmentTimingBinding(zoom, value: \.easeIn, edit: ZoomTimingEdit.easeIn),
+                                range: 0...max(0, project.duration), suffix: "s", sliderLimit: 3)
+                    NumberField(title: "Hold", value: segmentTimingBinding(zoom, value: \.hold, edit: ZoomTimingEdit.hold),
+                                range: 0...max(0, project.duration), suffix: "s", sliderLimit: 5)
+                    NumberField(title: "Zoom out", value: segmentTimingBinding(zoom, value: \.easeOut, edit: ZoomTimingEdit.easeOut),
+                                range: 0...max(0, project.duration), suffix: "s", sliderLimit: 3)
                 }
-                LabeledSlider(
-                    value: segmentTimingBinding(zoom, value: \.easeIn, edit: ZoomTimingEdit.easeIn),
-                    range: 0...3,
-                    label: "Zoom in",
-                    suffix: "s",
-                    decimals: 2
-                )
-                LabeledSlider(
-                    value: segmentTimingBinding(zoom, value: \.easeOut, edit: ZoomTimingEdit.easeOut),
-                    range: 0...3,
-                    label: "Zoom out",
-                    suffix: "s",
-                    decimals: 2
-                )
-                HStack(spacing: 8) {
-                    transitionPreset("Fast", incoming: 0.18, outgoing: 0.22, zoom: zoom)
-                    transitionPreset("Natural", incoming: ProjectSettings.defaultZoomEaseIn, outgoing: ProjectSettings.defaultZoomEaseOut, zoom: zoom)
-                    transitionPreset("Gentle", incoming: 0.8, outgoing: 1.0, zoom: zoom)
-                }
-                .controlSize(.small)
-                .disabled(zoom.wrappedValue.isInstant)
-                Text("In \(timing.easeIn, specifier: "%.2f")s · Hold \(timing.hold, specifier: "%.2f")s · Out \(timing.easeOut, specifier: "%.2f")s")
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(StudioTheme.secondaryText)
-                Button("Use project speeds") {
-                    zoom.wrappedValue = ZoomTiming.applying(.resetTransitions, to: zoom.wrappedValue,
-                        projectDuration: TimelineMath.zoomTimingLimit(for: zoom.wrappedValue, in: project), settings: project.settings)
-                }
-                .font(.system(size: 10))
+                .id(selected.id)
+                .transition(.opacity)
             }
-            InspectorSection("Focus point") {
-                LabeledSlider(value: zoom.targetX, range: 0...1, label: "Horizontal", suffix: "%", multiplier: 100, decimals: 0)
-                LabeledSlider(value: zoom.targetY, range: 0...1, label: "Vertical", suffix: "%", multiplier: 100, decimals: 0)
+            VStack(alignment: .leading, spacing: 10) {
+                DisclosureGroup("Exact timing") {
+                    VStack(spacing: 9) {
+                        NumberField(title: "Start", value: segmentTimingBinding(zoom, value: \.start, edit: ZoomTimingEdit.start), range: 0...max(0, project.duration), suffix: "s")
+                        NumberField(title: "End", value: segmentTimingBinding(zoom, value: \.end, edit: ZoomTimingEdit.end), range: 0...max(0, project.duration), suffix: "s")
+                        NumberField(title: "Total duration", value: segmentTimingBinding(zoom, value: \.duration, edit: ZoomTimingEdit.duration), range: 0...max(0, project.duration), suffix: "s")
+                        if !selected.isInstant {
+                            NumberField(title: "Zoom in ends", value: segmentTimingBinding(zoom, value: \.fullZoomStart, edit: ZoomTimingEdit.fullZoomAt), range: 0...max(0, project.duration), suffix: "s")
+                                .help("Timeline position. Moving this boundary keeps the clip's start and end fixed.")
+                            NumberField(title: "Zoom out starts", value: segmentTimingBinding(zoom, value: \.zoomOutStart, edit: ZoomTimingEdit.zoomOutAt), range: 0...max(0, project.duration), suffix: "s")
+                                .help("Timeline position. Moving this boundary keeps the clip's start and end fixed.")
+                        }
+                    }
+                    .id(selected.id)
+                    .padding(.top, 6)
+                }
+                Divider()
+                DisclosureGroup("Focus point") {
+                    VStack(spacing: 10) {
+                        LabeledSlider(value: zoom.targetX, range: 0...1, label: "Horizontal", suffix: "%", multiplier: 100, decimals: 0)
+                        LabeledSlider(value: zoom.targetY, range: 0...1, label: "Vertical", suffix: "%", multiplier: 100, decimals: 0)
+                    }.padding(.top, 6)
+                }
             }
+            .font(.system(size: 11, weight: .medium))
+            .padding(12)
+            .background(StudioTheme.inset, in: RoundedRectangle(cornerRadius: 10))
             Button(role: .destructive) {
-                let id = project.zoomSegments[index].id
-                project.zoomSegments.removeAll { $0.id == id }
+                project.zoomSegments.removeAll { $0.id == selected.id }
                 selectedZoomID = nil
             } label: {
                 Label("Remove zoom", systemImage: "trash")
@@ -347,7 +363,7 @@ struct EditorInspectorView: View {
                 let operation = edit(requested)
                 let limit: Double
                 switch operation {
-                case .easeIn, .easeOut, .pacing:
+                case .easeIn, .easeOut, .hold, .pacing:
                     limit = TimelineMath.zoomTimingLimit(for: zoom.wrappedValue, in: project)
                 default:
                     limit = project.duration
@@ -355,13 +371,6 @@ struct EditorInspectorView: View {
                 zoom.wrappedValue = ZoomTiming.applying(operation, to: zoom.wrappedValue, projectDuration: limit, settings: project.settings)
             }
         )
-    }
-
-    private func transitionPreset(_ title: String, incoming: Double, outgoing: Double, zoom: Binding<ZoomSegment>) -> some View {
-        Button(LocalizedStringKey(title)) {
-            zoom.wrappedValue = ZoomTiming.applying(.pacing(easeIn: incoming, hold: nil, easeOut: outgoing),
-                to: zoom.wrappedValue, projectDuration: TimelineMath.zoomTimingLimit(for: zoom.wrappedValue, in: project), settings: project.settings)
-        }
     }
 
     private func backgroundDisplayName(_ path: String) -> String {
@@ -1375,28 +1384,45 @@ struct EditorInspectorView: View {
                 project.zoomSegments[index].zoomFollowSpeed = value
             }
         )
-        let projectSpeed = project.settings.resolvedZoomFollowSpeed
-        Picker("Follow speed", selection: Binding(
-            get: { override.wrappedValue != nil },
-            set: { custom in override.wrappedValue = custom ? projectSpeed : nil }
-        )) {
-            Text("Project · \(projectSpeed, specifier: "%.2f")×").tag(false)
-            Text("Custom").tag(true)
-        }
-        .accessibilityIdentifier("editor.zoomFollowSpeedMode")
-        if segment.zoomFollowSpeed != nil {
-            let speed = segment.resolvedZoomFollowSpeed(settings: project.settings)
-            HStack {
-                Slider(value: Binding(get: { speed }, set: { override.wrappedValue = $0 }),
-                       in: ProjectSettings.zoomFollowSpeedRange)
-                    .accessibilityLabel(Text("Follow speed"))
-                    .accessibilityValue(Text("\(speed, specifier: "%.2f")×"))
-                    .accessibilityIdentifier("editor.zoomFollowSpeed")
-                Text("\(speed, specifier: "%.2f")×")
-                    .font(.system(size: 10).monospacedDigit())
-                    .foregroundStyle(StudioTheme.secondaryText)
+        if project.settings.resolvedZoomFollowsCursor == 0 {
+            Button("Enable project follow") {
+                project.settings.zoomFollowsCursor = ProjectSettings.defaultZoomFollowsCursor
             }
             .controlSize(.small)
+            .accessibilityIdentifier("editor.enableProjectFollow")
+        } else {
+            let projectSpeed = project.settings.resolvedZoomFollowSpeed
+            let speed = Binding<Double>(
+                get: {
+                    project.zoomSegments.first { $0.id == segment.id }?
+                        .resolvedZoomFollowSpeed(settings: project.settings) ?? projectSpeed
+                },
+                set: { override.wrappedValue = $0 }
+            )
+            HStack {
+                Text("Follow speed")
+                Spacer()
+                Text("\(speed.wrappedValue, specifier: "%.2f")×")
+                    .monospacedDigit()
+                    .foregroundStyle(StudioTheme.secondaryText)
+            }.font(.system(size: 11))
+            Picker("Follow speed", selection: Binding(
+                get: { override.wrappedValue != nil },
+                set: { custom in override.wrappedValue = custom ? (override.wrappedValue ?? projectSpeed) : nil }
+            )) {
+                Text("Project · \(projectSpeed, specifier: "%.2f")×").tag(false)
+                Text("This zoom").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .accessibilityIdentifier("editor.zoomFollowSpeedMode")
+            Slider(value: speed, in: ProjectSettings.zoomFollowSpeedRange, step: 0.05)
+                .controlSize(.small)
+                .accessibilityLabel(Text("Follow speed"))
+                .accessibilityValue(Text("\(speed.wrappedValue, specifier: "%.2f")×"))
+                .accessibilityIdentifier("editor.zoomFollowSpeed")
+                .help("Adjust this zoom only. Select Project to restore its default.")
         }
     }
 
@@ -2045,17 +2071,29 @@ private struct NumberField: View {
     @Binding var value: Double
     let range: ClosedRange<Double>
     let suffix: String
+    var sliderLimit: Double? = nil
+    @State private var dragLimit: Double?
     @State private var draft = ""
     @State private var originalDraft = ""
     @FocusState private var isFocused: Bool
 
     var body: some View {
         HStack {
-            Text(LocalizedStringKey(title)).font(.system(size: 10))
-            Spacer()
+            Text(LocalizedStringKey(title)).font(.system(size: sliderLimit == nil ? 10 : 11))
+                .frame(width: sliderLimit == nil ? nil : 54, alignment: .leading)
+            if let sliderLimit {
+                // Keep the scale fixed during a drag, including long holds
+                // entered via the numeric field beyond the usual range.
+                let upper = max(sliderLimit, value)
+                Slider(value: $value, in: 0...(dragLimit ?? upper), onEditingChanged: { editing in
+                    dragLimit = editing ? upper : nil
+                })
+                    .accessibilityLabel(Text(LocalizedStringKey(title)))
+                    .controlSize(.small)
+            } else { Spacer() }
             TextField(LocalizedStringKey(title), text: $draft)
                 .textFieldStyle(.roundedBorder)
-                .frame(width: 76)
+                .frame(width: sliderLimit == nil ? 76 : 54)
                 .focused($isFocused)
                 .accessibilityLabel(Text(LocalizedStringKey(title)))
                 .onSubmit { commit() }

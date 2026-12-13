@@ -171,10 +171,13 @@ struct ToolbarSnapshotTests {
             clickEvents: [ClickEvent(time: 1, x: 0.5, y: 0.5, button: .left)]
         )
         inspectorProject.settings.cursorAppearance = .accent
+        inspectorProject.zoomSegments = TimelineMath.generateZoomSegments(
+            from: inspectorProject.clickEvents, duration: inspectorProject.duration, settings: inspectorProject.settings)
         inspectorProject.regionEffects = [RegionEffect(clipID: inspectorProject.id,
             sourceStart: 1, sourceEnd: 4,
             rect: NormalizedRegionRect(x: 0.2, y: 0.2, width: 0.4, height: 0.4), preset: .tilt)]
         for (name, width, height, tool) in [("inspector-cursor.png", 330, 720, EditorTool.cursor),
+                                          ("inspector-zoom.png", 292, 760, EditorTool.zoom),
                                           ("inspector-region.png", 292, 760, EditorTool.focus)] {
             let binding = Binding<RecordingProject>(
                 get: { inspectorProject },
@@ -182,7 +185,7 @@ struct ToolbarSnapshotTests {
             )
             let view = EditorInspectorView(
                 project: binding,
-                selectedZoomID: .constant(nil),
+                selectedZoomID: .constant(tool == .zoom ? inspectorProject.zoomSegments.first?.id : nil),
                 selectedChapterID: .constant(nil),
                 selectedClipID: .constant(nil),
                 selectedRegionEffectID: .constant(inspectorProject.regionEffects?.first?.id),
@@ -210,7 +213,7 @@ struct ToolbarSnapshotTests {
             let image = try renderOffscreen(view, width: width, height: height)
             let variedPixels = countDistinctColors(image)
             precondition(variedPixels > 80,
-                         "The cursor inspector snapshot must contain the rendered style gallery")
+                         "The \(tool) inspector snapshot must contain the rendered controls")
             let url = output.appendingPathComponent(name)
             guard let destination = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) else {
                 throw SnapshotError.renderFailed

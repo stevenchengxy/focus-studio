@@ -4,7 +4,7 @@ import FocusStudioCore
 
 @MainActor
 enum EditorPlaybackRegression {
-    static func run() {
+    static func run() async {
         func command(_ key: UInt16, _ modifiers: NSEvent.ModifierFlags = [], repeat repeated: Bool = false, editing: Bool = false) -> EditorTransportCommand? {
             EditorTransportCommand.resolve(keyCode: key, modifiers: modifiers, isRepeat: repeated, isEditingText: editing)
         }
@@ -38,7 +38,78 @@ enum EditorPlaybackRegression {
         precondition(59.9996.editorTimecode == "01:00.000", "Timecode carries milliseconds into the next minute")
         precondition((-1.0).editorTimecode == "00:00.000")
         regionEffectPlacement()
-        print("EditorPlaybackRegression: PASS (transport, frame stepping, timeline pointer snapping and end bounds)")
+        zoomTimingControls()
+        await previewScrubbing()
+        print("EditorPlaybackRegression: PASS (transport, frame stepping, zoom timing, timeline pointer snapping, seek coalescing and end bounds)")
+    }
+
+    private static func zoomTimingControls() {
+        var project = RecordingProject(title: "Pace", sourceVideoPath: "/fixture.mp4",
+                                       duration: 12, sourceWidth: 960, sourceHeight: 540)
+        let zoom = ZoomSegment(start: 1, end: 5, targetX: 0.5, targetY: 0.5, scale: 1.75, zoomFollowSpeed: 0.45)
+        let initial = ZoomTiming.resolve(zoom, settings: project.settings)
+        var previous = 0.0
+        for pace in [ZoomPace.fast, .natural, .gentle] {
+            let changed = pace.apply(to: zoom, in: project)
+            let timing = ZoomTiming.resolve(changed, settings: project.settings)
+            precondition(pace.matches(timing) && timing.easeIn + timing.easeOut > previous)
+            precondition(abs(timing.hold - initial.hold) < 1e-8 && changed.zoomFollowSpeed == zoom.zoomFollowSpeed,
+                         "Changing pace should preserve reading time and this zoom's follow override")
+            previous = timing.easeIn + timing.easeOut
+        }
+        project.editCutTimes = [5.1]
+        precondition(ZoomPace.gentle.apply(to: zoom, in: project).end <= 5.1 + 1e-8)
+        precondition(ZoomTimingGraph.time(at: -1, in: initial) == 1)
+        precondition(ZoomTimingGraph.time(at: 0.5, in: initial) == 3)
+        precondition(ZoomTimingGraph.time(at: 1.8, in: initial) == 5)
+        let clock = EditorPlaybackClock()
+        clock.update(12)
+        clock.requestSeek(to: 0)
+        precondition(clock.hasPendingSeek && clock.time == 0)
+        precondition(clock.takeSeekTarget() == 0 && !clock.hasPendingSeek)
+    }
+
+    private static func previewScrubbing() async {
+        let queue = PreviewSeekQueue()
+        var requests: [Double] = []
+        var callbacks: [@MainActor @Sendable (Bool) -> Void] = []
+        var cancellations = 0
+        var results: [Bool] = []
+        func scrub(_ time: Double) {
+            queue.submit(time, decode: { target, done in
+                requests.append(target)
+                callbacks.append(done)
+            }, cancel: { cancellations += 1 }, settled: { results.append($0) })
+        }
+
+        scrub(5)
+        for frame in (0..<120).reversed() { scrub(Double(frame) / 30) }
+        precondition(requests == [5] && cancellations == 0, "A drag must let the decoder finish its frame")
+        callbacks[0](true)
+        precondition(queue.isSeeking && results.isEmpty && requests == [5, 0],
+                     "Skip stale frames and withhold playback until the final exact seek")
+        scrub(2)
+        scrub(0)
+        callbacks[1](true)
+        precondition(!queue.isSeeking && requests == [5, 0] && results == [true],
+                     "Returning to the frame being decoded must not seek it twice")
+
+        scrub(7)
+        queue.reset()
+        scrub(3)
+        callbacks[2](true)
+        precondition(queue.isSeeking && results == [true], "An old composition must not resume playback")
+        callbacks[3](false)
+        precondition(requests.suffix(2) == [3, 3] && queue.isSeeking)
+        callbacks[4](false)
+        precondition(!queue.isSeeking && results == [true, false], "A failed exact seek must retry once and release playback")
+
+        let stalled = PreviewSeekQueue(timeout: .zero)
+        stalled.submit(1, decode: { _, _ in }, cancel: { cancellations += 1 }, settled: { results.append($0) })
+        let deadline = ContinuousClock.now + .seconds(2)
+        while stalled.isSeeking && ContinuousClock.now < deadline { await Task.yield() }
+        precondition(!stalled.isSeeking && cancellations == 2 && results == [true, false, false],
+                     "A stalled decoder must have bounded retries and release the transport")
     }
 
     private static func regionEffectPlacement() {

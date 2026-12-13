@@ -980,6 +980,7 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
     private let followOffsets: [CursorFollow.Sample]
     private let sortedClicks: [ClickEvent]
     private let clickTimes: [Double]
+    private let effectCuts: [Double]
     private let recordingCamera: ZoomCameraPath
     /// Imported assets may use authored camera moves, but never inherit
     /// recording clicks, crop coordinates or cursor-follow drift.
@@ -1068,6 +1069,7 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
             .compactMap { sourceCropInsets.croppedZoomSegment($0) }
             .sorted { $0.start < $1.start }
         let cutTimes = project.editCutTimes ?? []
+        self.effectCuts = (cutTimes + interactions.discontinuityTimes).filter { $0.isFinite && $0 >= 0 }.sorted()
         let cameraCuts = project.interactionTrace?.source == .execution ? cutTimes + interactions.discontinuityTimes : cutTimes
         let camera = ZoomCameraPath(segments: zoomSegments, settings: project.settings, discontinuities: cameraCuts)
         self.recordingCamera = camera
@@ -1191,10 +1193,14 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
                 y: geometry.screenFrame.minY
             ))
 
+        // A hard cut is not a camera move. Only use motion and clicks from
+        // the incoming shot, including clicks exactly on its first frame.
+        let cutIndex = insertionIndex(atOrBefore: seconds, times: effectCuts)
+        let shotStart = cutIndex >= 0 ? effectCuts[cutIndex] : 0
         let motionBlur = project.settings.motionBlur.clamped(to: 0...1)
         if motionBlur > 0 {
             let frameInterval = 1 / Double(project.settings.frameRate.clamped(to: 1...120))
-            let previousTime = max(0, seconds - frameInterval)
+            let previousTime = max(shotStart, seconds - frameInterval)
             let previousZoom = zoomState(at: previousTime)
             let elapsed = max(0.001, seconds - previousTime)
             // The zoom focus always lands on the centre of the screen frame, so
@@ -1243,10 +1249,10 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
         )
 
         var overlays = project.settings.showClickRing
-            ? clickRingLayers(at: seconds, camera: camera, canvasRect: canvasRect) : []
+            ? clickRingLayers(at: seconds, since: shotStart, camera: camera, canvasRect: canvasRect) : []
         // Feedback sits beneath the pointer. Region effects route each layer by
         // its hotspot, retaining only one arrow and one click ring per event.
-        if let pointer = cursorLayer(at: seconds, camera: camera, canvasRect: canvasRect) {
+        if let pointer = cursorLayer(at: seconds, since: shotStart, camera: camera, canvasRect: canvasRect) {
             overlays.append(pointer)
         }
         let sourceToCanvas = CGAffineTransform(translationX: -sourceCropRect.minX,
@@ -1468,7 +1474,8 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
         return (filter.outputImage ?? CIImage(color: .white)).cropped(to: frame)
     }
 
-    private func cursorLayer(at seconds: Double, camera: ZoomFrameTransform, canvasRect: CGRect) -> RegionEffectOverlay? {
+    private func cursorLayer(at seconds: Double, since shotStart: Double,
+                             camera: ZoomFrameTransform, canvasRect: CGRect) -> RegionEffectOverlay? {
         guard project.resolvedCursorOverlayVisible,
               let sourcePosition = cursorPosition(at: seconds),
               let croppedPosition = sourceCropInsets.croppedPoint(
@@ -1490,7 +1497,7 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
         )
         let sourceReferenceScale = geometry.screenFrame.width / CGFloat(visibleSourceReferenceWidth)
         let baseScale = max(0.5, sourceReferenceScale) * project.settings.resolvedCursorScale
-            * cursorPressScale(at: seconds)
+            * cursorPressScale(at: seconds, since: shotStart)
         let opacity = cursorOpacity(at: seconds)
         func placed(_ graphic: CursorArtwork.Graphic, scaleMultiplier: CGFloat, alpha: Double) -> CIImage {
             // Artwork drawn finer than the reference grid renders at the same
@@ -1532,7 +1539,8 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
         return RegionEffectOverlay(image: incoming.composited(over: outgoing), anchor: canvasPoint)
     }
 
-    private func clickRingLayers(at seconds: Double, camera: ZoomFrameTransform, canvasRect: CGRect) -> [RegionEffectOverlay] {
+    private func clickRingLayers(at seconds: Double, since shotStart: Double,
+                                 camera: ZoomFrameTransform, canvasRect: CGRect) -> [RegionEffectOverlay] {
         let settings = project.settings.resolvedClickAnimation
         let color = CIColor(hex: settings.colorHex) ?? CIColor(red: 0.545, green: 0.482, blue: 1)
         let outputScale = min(canvasRect.width, canvasRect.height) / 1080
@@ -1541,7 +1549,7 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
         while clickIndex >= 0 {
             let click = sortedClicks[clickIndex]
             let age = seconds - click.time
-            if age >= settings.duration { break }
+            if click.time < shotStart || age >= settings.duration { break }
             let point = camera.mappedPoint(x: click.x, y: click.y)
             let canvasPoint = CGPoint(
                 x: geometry.screenFrame.minX + point.x * geometry.screenFrame.width,
@@ -1575,7 +1583,7 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
         return result
     }
 
-    private func cursorPressScale(at seconds: Double) -> Double {
+    private func cursorPressScale(at seconds: Double, since shotStart: Double) -> Double {
         let settings = project.settings.resolvedClickAnimation
         guard settings.resolvedPressStyle != .none else { return 1 }
         let pressDuration = ClickAnimationMath.pressDuration(settings: settings)
@@ -1584,7 +1592,7 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
         var rebound: Double = 0
         while clickIndex >= 0 {
             let age = seconds - sortedClicks[clickIndex].time
-            if age > pressDuration { break }
+            if sortedClicks[clickIndex].time < shotStart || age > pressDuration { break }
             // Independent continuous envelopes preserve feedback when a second
             // click starts before the first press has settled.
             let candidate = ClickAnimationMath.cursorPressScale(age: age, settings: settings)

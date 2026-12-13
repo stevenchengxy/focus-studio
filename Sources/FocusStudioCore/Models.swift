@@ -211,7 +211,20 @@ public struct ZoomAutomaticSource: Codable, Hashable, Sendable {
     public var typingActivity: [TypingActivity]?
     /// Original pre-edit end used only to migrate cues without exact members.
     public var originalEnd: Double?
-    public var retainedZoomEntrance: RetainedZoomEntrance?
+    public var retainedZoomEntrance: RetainedZoomEntrance? {
+        didSet {
+            // Timing and focus edits release ownership of the captured move.
+            if retainedZoomEntrance == nil { splitOrigin = nil }
+        }
+    }
+    /// A video split keeps independent editor blocks, but does not itself
+    /// introduce a second camera entrance. Older projects have no link.
+    struct SplitOrigin: Codable, Hashable, Sendable {
+        let id: UUID
+        let offset: Double
+        let startsAtPivot: Bool
+    }
+    var splitOrigin: SplitOrigin?
 
     public init(
         start: Double,
@@ -332,11 +345,28 @@ public struct ZoomSegment: Codable, Hashable, Sendable, Identifiable {
 
     /// A derived clip owns its timeline. Preserve the original camera intent and
     /// its effective timings without allowing regeneration to replace the copy.
-    mutating func freezeCamera(from original: ZoomSegment, settings: ProjectSettings) {
+    mutating func freezeCamera(from original: ZoomSegment, sourceStart: Double, settings: ProjectSettings,
+                               split: Bool = false) {
         kind = .manual
         isEnabled = original.isEnabled && (original.kind == .manual || settings.autoZoomEnabled)
         automaticSource?.retainedZoomEntrance = original.automaticEntrance
-        if !original.isInstant, abs((end - start) - (original.end - original.start)) < 1e-8 {
+        let origin = original.automaticSource?.splitOrigin
+        if !original.isInstant, split || origin != nil {
+            if automaticSource == nil {
+                // A manual move must not claim any recorded clicks or typing.
+                automaticSource = .init(start: start, targetX: targetX, targetY: targetY,
+                                        clickIDs: [], typingActivity: [], originalEnd: end)
+            }
+            let offset = sourceStart - original.start
+            let atPivot = offset == 0 ? origin?.startsAtPivot == true
+                : original.automaticSource?.focusPoints?.contains { abs($0.offset - offset) < 1e-9 } == true
+            automaticSource?.splitOrigin = .init(id: origin?.id ?? original.id,
+                offset: (origin?.offset ?? 0) + offset, startsAtPivot: atPivot)
+            // Each piece can be shorter than the original entrance. Fit
+            // the saved timing only after joining the render path.
+            zoomEaseIn = original.zoomEaseIn ?? settings.zoomEaseIn
+            zoomEaseOut = original.zoomEaseOut ?? settings.zoomEaseOut
+        } else if !original.isInstant, abs((end - start) - (original.end - original.start)) < 1e-8 {
             let timing = ZoomTiming.resolve(original, settings: settings)
             zoomEaseIn = timing.easeIn
             zoomEaseOut = timing.easeOut

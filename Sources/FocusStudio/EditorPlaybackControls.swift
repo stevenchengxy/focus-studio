@@ -8,6 +8,20 @@ import SwiftUI
 @MainActor
 final class EditorPlaybackClock: ObservableObject {
     @Published private(set) var time = 0.0
+    private(set) var hasPendingSeek = false
+
+    // The player may report its old position before SwiftUI delivers the
+    // seek revision, especially when Play at the end also rewinds to zero.
+    func requestSeek(to target: Double) {
+        guard target.isFinite else { return }
+        hasPendingSeek = true
+        update(target)
+    }
+
+    func takeSeekTarget() -> Double {
+        hasPendingSeek = false
+        return time
+    }
 
     func update(_ time: Double) {
         guard time.isFinite else { return }

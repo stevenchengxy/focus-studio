@@ -45,6 +45,53 @@ func cursorStabilityFailures() -> [String] {
     expect(zip(cornerFinished, cornerFinished.dropFirst()).allSatisfy { $1.x >= $0.x - 1e-10 },
            "a direct glide cannot overshoot or reverse between endpoints")
 
+    // An approach and immediate retreat is meaningful even without a click,
+    // a confirmed hand shape, or a long enough pause to count as a dwell.
+    for hz in [30, 60, 120] {
+        let rate = Double(hz)
+        let reversal = (0...Int(1.6 * rate)).map { i -> CursorSample in
+            let t = Double(i) / rate
+            let out = min(1, t / 0.8), back = max(0, (t - 0.8) / 0.8)
+            return .init(time: t, x: 0.2 + 0.62 * out - 0.52 * back, y: 0.5 - 0.25 * out + 0.15 * back,
+                         cursorKind: abs(t - 0.8) < 0.025 ? .pointingHand : .arrow, isDragging: false)
+        }
+        let finished = finish(reversal)
+        let apex = point(0.8, finished)
+        expect(hypot(apex.x - 0.82, apex.y - 0.25) < 0.0001,
+               "a brief visit to a button survives a diagonal reversal at \(hz) Hz")
+        for time in [0.8 - 1.0 / 60, 0.8 + 1.0 / 60] {
+            let nearby = point(time, finished)
+            expect(nearby.x < apex.x && apex.x - nearby.x < 0.001,
+                   "the pointer eases on both sides of a turn at \(hz) Hz")
+        }
+        let sweep = reversal.map { sample in
+            CursorSample(time: sample.time, x: 0.2 + 0.35 * sample.time, y: 0.5, isDragging: false)
+        }
+        var impulse = sweep
+        impulse[impulse.count / 2].x = 0.99
+        expect(finish(impulse) == finish(sweep), "one noisy sample cannot introduce a turn at \(hz) Hz")
+    }
+
+    // At 120 Hz this crosses a 26 px link in 33 ms or a 128 px field
+    // in 167 ms. Neither the hidden nor the displayed shape change is a stop.
+    for frames in [0, 4, 20] {
+        let sweep = (0...240).map { index -> CursorSample in
+            let time = Double(index) / 120
+            let onControl = (120..<(120 + frames)).contains(index)
+            return .init(time: time, x: 0.1 + 0.4 * time, y: 0.5,
+                         cursorKind: onControl ? .pointingHand : .arrow, isDragging: false)
+        }
+        let finished = finish(sweep)
+        let interior = finished.filter { (0.5...1.5).contains($0.time) }
+        let speeds = zip(interior, interior.dropFirst()).map { ($1.x - $0.x) / ($1.time - $0.time) }
+        expect(speeds.allSatisfy { (0.3...0.5).contains($0) },
+               "a steady sweep maintains speed across a \(frames)-frame control")
+        let error = finished.map { abs($0.x - (0.1 + 0.4 * $0.time)) }.max()!
+        expect(error < 0.035, "long glides stay close to the recorded timing (\(error))")
+        expect(CursorMotion.kindChangeIndices(finished).count == (frames == 20 ? 2 : 0),
+               "continuous motion preserves the independently confirmed cursor shape")
+    }
+
     let actions = (0...140).map { index -> CursorSample in
         let time = Double(index) / 100
         return CursorSample(time: time, x: 0.15 + 0.65 * time / 1.4,

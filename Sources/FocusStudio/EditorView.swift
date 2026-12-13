@@ -362,10 +362,7 @@ struct EditorView: View {
         selectedTool = .focus
     }
 
-    private var currentTime: Double {
-        get { playbackClock.time }
-        nonmutating set { playbackClock.update(newValue) }
-    }
+    private var currentTime: Double { playbackClock.time }
 
     private var seekBinding: Binding<Double> {
         Binding(get: { currentTime }, set: { seek(to: $0) })
@@ -373,7 +370,7 @@ struct EditorView: View {
 
     private func seek(to time: Double) {
         isPlaying = false
-        currentTime = time.clamped(to: 0...max(0, project.duration))
+        playbackClock.requestSeek(to: time.clamped(to: 0...max(0, project.duration)))
         seekRevision += 1
     }
 

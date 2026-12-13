@@ -318,12 +318,33 @@ public enum TimelineMath {
         }
     }
 
-    /// Speed edits cannot run past a hard edit join into a different shot.
+    /// A navigation or capture-geometry change also ends a shot, even in an
+    /// unedited recording. Resolve the trace once per global timing change.
+    private static func zoomCuts(in project: RecordingProject, trace: InteractionTraceResolution?) -> [Double] {
+        ((project.editCutTimes ?? []) + (trace?.discontinuityTimes ?? []))
+            .filter { $0.isFinite && $0 > 0 && $0 < project.duration }.sorted()
+    }
+
     public static func zoomTimingLimit(for segment: ZoomSegment, in project: RecordingProject) -> Double {
-        let nextCut = (project.editCutTimes ?? []).filter {
-            $0.isFinite && $0 > segment.start + 0.000_001
-        }.min() ?? project.duration
-        return min(project.duration, nextCut)
+        // A continuous capture with one geometry has no trace cuts. Avoid
+        // sorting and materializing its entire cursor path on every slider tick.
+        // For potential cuts, retain the resolver's validation and ID semantics.
+        let trace = project.interactionTrace.flatMap { trace -> InteractionTraceResolution? in
+            guard let first = trace.events.first, trace.events.contains(where: {
+                $0.kind == .discontinuity || $0.geometryGeneration != first.geometryGeneration
+            }) else { return nil }
+            return trace.resolved(duration: project.duration)
+        }
+        return zoomTimingLimit(after: segment.start, cuts: zoomCuts(in: project, trace: trace), duration: project.duration)
+    }
+
+    private static func zoomTimingLimit(after start: Double, cuts: [Double], duration: Double) -> Double {
+        var low = 0, high = cuts.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if cuts[mid] <= start + 0.000_001 { low = mid + 1 } else { high = mid }
+        }
+        return low < cuts.count ? cuts[low] : duration
     }
 
     /// Explicit global timing edits shared by the Inspector and MCP. Existing
@@ -340,11 +361,14 @@ public enum TimelineMath {
               easeIn != nil || hold != nil || easeOut != nil else { return }
         let oldSettings = project.settings
         let original = project.zoomSegments
+        let trace = project.interactionTrace?.resolved(duration: project.duration)
+        let cuts = zoomCuts(in: project, trace: trace)
+        let limits = original.map { zoomTimingLimit(after: $0.start, cuts: cuts, duration: project.duration) }
         let order = original.indices.filter { original[$0].kind == .automatic && original[$0].isEnabled }
             .sorted { original[$0].start < original[$1].start }
         let handedOff = Set(zip(order, order.dropFirst()).compactMap { index, nextIndex -> Int? in
             original[nextIndex].start < original[index].end
-                && original[nextIndex].start < zoomTimingLimit(for: original[index], in: project) ? index : nil
+                && original[nextIndex].start < limits[index] ? index : nil
         })
         if let easeIn { project.settings.zoomEaseIn = max(0, easeIn) }
         if let hold { project.settings.zoomHold = max(0, hold) }
@@ -352,7 +376,7 @@ public enum TimelineMath {
         let typing = project.settings.resolvedTypingZoom.enabled ? project.resolvedTypingActivity : []
         var clickTimes: [UUID: Double] = [:]
         if hold != nil {
-            for click in project.resolvedClickEvents { clickTimes[click.id] = click.time }
+            for click in trace?.clickEvents ?? project.clickEvents { clickTimes[click.id] = click.time }
         }
         for index in project.zoomSegments.indices {
             let segment = original[index]
@@ -396,7 +420,7 @@ public enum TimelineMath {
                 hold: isTyping ? nil : hold.map { span + max(0, $0) },
                 easeOut: easeOut,
                 settings: oldSettings,
-                endLimit: zoomTimingLimit(for: segment, in: project)
+                endLimit: limits[index]
             )
         }
         // Work backwards so an earlier focus cannot reappear after its successor.
@@ -408,7 +432,7 @@ public enum TimelineMath {
             var segment = project.zoomSegments[index]
             let timing = ZoomTiming.resolve(segment, settings: project.settings)
             let next = ZoomTiming.resolve(project.zoomSegments[nextIndex], settings: project.settings)
-            let handoff = min(zoomTimingLimit(for: segment, in: project), next.end, next.fullZoomStart + timing.easeOut)
+            let handoff = min(limits[index], next.end, next.fullZoomStart + timing.easeOut)
             if old.zoomOutStart >= oldNext.fullZoomStart - 0.000_001 {
                 // Preserve an already committed nearby-click handoff.
                 segment.end = max(segment.end, handoff)
@@ -424,25 +448,24 @@ public enum TimelineMath {
             let end = project.zoomSegments[index].end
             project.zoomSegments[index].automaticSource?.originalEnd = end
         }
-        mergeRetimedClicks(in: &project)
+        mergeRetimedClicks(in: &project, cuts: cuts)
     }
 
     /// Timing edits can join previously separate shots. Combine only existing
     /// click blocks, so deleted actions and manually edited intervals stay put.
-    private static func mergeRetimedClicks(in project: inout RecordingProject) {
+    private static func mergeRetimedClicks(in project: inout RecordingProject, cuts: [Double]) {
         func isClick(_ cue: ZoomSegment) -> Bool {
             cue.kind == .automatic && cue.isEnabled && !cue.isInstant
                 && cue.automaticSource?.clickIDs?.isEmpty == false
                 && cue.automaticSource?.typingActivity?.isEmpty != false
         }
-        let cuts = (project.editCutTimes ?? []) + (project.interactionTrace?.resolved(duration: project.duration).discontinuityTimes ?? [])
         var merged: [ZoomSegment] = []
         for cue in project.zoomSegments {
             guard let i = merged.indices.last, isClick(cue), isClick(merged[i]),
                   cue.start >= merged[i].start, cue.start < merged[i].end,
                   cue.scale == merged[i].scale, cue.motionPreset == merged[i].motionPreset,
                   cue.zoomFollowSpeed == merged[i].zoomFollowSpeed,
-                  !cuts.contains(where: { $0 > merged[i].start && $0 <= cue.start }) else {
+                  cue.start < zoomTimingLimit(after: merged[i].start, cuts: cuts, duration: project.duration) else {
                 merged.append(cue)
                 continue
             }

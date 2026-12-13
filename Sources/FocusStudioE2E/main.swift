@@ -1659,12 +1659,16 @@ enum FocusStudioE2E {
         // camera on the first presented frame of the new page.
         var navigation = project
         navigation.duration = 2
+        navigation.settings.motionBlur = 1
+        navigation.settings.showClickRing = true
+        navigation.settings.cursorScale = 3
         let cut = 1.038
         navigation.interactionTrace = InteractionTrace(sessionID: UUID(), source: .execution, events: [
             .init(sequence: 0, time: 0, kind: .move, x: 0.5, y: 0.5),
             .init(sequence: 1, time: 0.1, kind: .move, x: 0.74, y: 0.5),
-            .init(sequence: 2, time: cut, kind: .discontinuity, geometryGeneration: 1),
-            .init(sequence: 3, time: cut, kind: .move, x: 0.5, y: 0.5, geometryGeneration: 1)
+            .init(sequence: 2, time: cut - 0.05, kind: .click, x: 0.74, y: 0.5),
+            .init(sequence: 3, time: cut, kind: .discontinuity, geometryGeneration: 1),
+            .init(sequence: 4, time: cut, kind: .move, x: 0.5, y: 0.5, geometryGeneration: 1)
         ])
         let navigationPreview = makeImageGenerator(for: try await ProjectVideoRenderer.prepare(project: navigation))
         let navigationURL = outputDirectory.appendingPathComponent("camera-navigation-cut.mp4")
@@ -1686,6 +1690,37 @@ enum FocusStudioE2E {
             print(String(format: "Navigation cut: outgoing pan %.2f px, first new-page frame error %.2f px",
                          abs(reference - outgoing), abs(reference - incoming)))
         }
+
+        // A sharp, stationary frame with no click is the expected result even
+        // when the outgoing camera and pointer were moving right up to the cut.
+        let firstTime = CMTime(value: firstFrame, timescale: Int32(spec.frameRate))
+        func incomingFrame(_ candidate: RecordingProject) async throws -> CGImage {
+            let generator = makeImageGenerator(for: try await ProjectVideoRenderer.prepare(project: candidate))
+            return try await generator.image(at: firstTime).image
+        }
+        var clean = navigation
+        clean.settings.motionBlur = 0
+        clean.interactionTrace?.events[2].kind = .move
+        let referenceFrame = try await incomingFrame(clean)
+        let newPage = try await navigationPreview.image(at: firstTime).image
+        try require(imageDifference(newPage, referenceFrame).changedPixels == 0,
+                    "navigation retained outgoing blur, click ring or cursor press")
+
+        // A timeline cut must behave the same way, without dropping a click
+        // that belongs to the first frame of the new shot.
+        var edited = clean
+        edited.cursorSamples = [CursorSample(time: 0, x: 0.5, y: 0.5)]
+        edited.interactionTrace = nil
+        let editCut = 1.0 // Allow one frame for a new ripple to become visible.
+        edited.editCutTimes = [editCut]
+        edited.clickEvents = [ClickEvent(time: editCut - 0.01, x: 0.4, y: 0.5, button: .left)]
+        let editedFrame = try await incomingFrame(edited)
+        try require(imageDifference(editedFrame, referenceFrame).changedPixels == 0,
+                    "timeline cut retained the outgoing click")
+        edited.clickEvents.append(ClickEvent(time: editCut, x: 0.5, y: 0.5, button: .left))
+        let clicked = try await incomingFrame(edited)
+        try require(imageDifference(clicked, referenceFrame).changedPixels > 0,
+                    "timeline cut removed the incoming click")
     }
 
     private static func validateSegmentFollowSpeed(project: RecordingProject, outputDirectory: URL) async throws {

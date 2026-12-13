@@ -61,5 +61,55 @@ func cursorPanFailures() -> [String] {
                    "a later focus should settle exactly at its reachable destination")
         }
     }
+    // Fast strokes can cover as much distance per tick as an isolated sample
+    // jump. Exercise the delivered pointer and lens together, including exit.
+    func sweep(from start: Double, to end: Double, duration: Double, scale: Double,
+               click: Bool = false, smooth: Bool = true) -> [Double] {
+        var settings = ProjectSettings()
+        settings.zoomScale = scale
+        var clicks = [ClickEvent(time: 0.1, x: start, y: 0.5, button: .left)]
+        if click { clicks.append(ClickEvent(time: 1.1 + duration, x: end, y: 0.5, button: .left)) }
+        let cues = TimelineMath.generateZoomSegments(from: clicks, duration: 6, settings: settings)
+        let raw = (0...720).map { i -> CursorSample in
+            let time = Double(i) / 120
+            let u = ((time - 1.1) / duration).clamped(to: 0...1)
+            return .init(time: time, x: start + (end - start) * u, y: 0.5, isDragging: false)
+        }
+        let cursor = smooth ? CursorMotion.smoothedPath(samples: raw, clicks: clicks, sigma: 0.085) : raw
+        let follow = CursorFollow.offsets(duration: 6, segments: cues, settings: settings, cursor: cursor,
+                                          strength: settings.resolvedZoomFollowsCursor)
+        var centers: [Double] = []
+        for i in 0...720 {
+            let time = Double(i) / 120
+            let base = TimelineMath.zoomState(at: time, segments: cues, settings: settings)
+            let offset = CursorFollow.offset(at: time, samples: follow)
+            let center = base.centerX + offset.dx
+            let x = TimelineMath.cursorPosition(at: time, samples: cursor)!.x
+            if abs(x - center) * base.scale > 0.5 {
+                failures.append("cursor pan: \(scale)× pointer left the viewport at \(time)s")
+                break
+            }
+            if i.isMultiple(of: 2), (1...2.25).contains(time) { centers.append(center * scale * 1920) }
+        }
+        return centers
+    }
+    _ = sweep(from: 0.28, to: 0.89, duration: 0.4, scale: 2.5, click: true)
+    _ = sweep(from: 0.25, to: 0.98, duration: 0.8, scale: 2.5)
+    _ = sweep(from: 0.75, to: 0.02, duration: 0.8, scale: 2.5)
+    for magnification in [1.75, 2.5] {
+        _ = sweep(from: 0.15, to: 0.95, duration: 0.14, scale: magnification, click: true)
+        _ = sweep(from: 0.85, to: 0.05, duration: 0.14, scale: magnification, click: true)
+    }
+    let flick = sweep(from: 0.15, to: 0.95, duration: 0.14, scale: 3, click: true)
+    let flickSpeeds = zip(flick, flick.dropFirst()).map { $1 - $0 }
+    expect(flickSpeeds.allSatisfy { abs($0) < 530 },
+           "a 140 ms flick should spread edge catch-up across multiple frames")
+    expect(zip(flickSpeeds, flickSpeeds.dropFirst()).allSatisfy { abs($1 - $0) < 160 },
+           "a short, high-magnification flick must not snap to the safety margin")
+    let quick = sweep(from: 0.5, to: 0.91, duration: 0.32, scale: 2, smooth: false)
+    let speeds = zip(quick, quick.dropFirst()).map { $1 - $0 }
+    expect(speeds.allSatisfy { $0 >= -1e-6 }, "a straight swipe must not rewind the camera")
+    expect(zip(speeds, speeds.dropFirst()).allSatisfy { abs($1 - $0) < 12 },
+           "edge correction should ease into the pan without a velocity spike at 60 fps")
     return failures
 }

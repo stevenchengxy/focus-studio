@@ -167,13 +167,15 @@ public struct DemoTimelineEdit: Sendable {
             // execution trace, never an unrelated physical typing stream.
             if trace.source == .execution { result.typingActivity = typing ?? [] }
         }
+        let hasClickIDs = original.zoomSegments.contains { $0.automaticSource?.clickIDs?.isEmpty == false }
+        let retainedClicks = hasClickIDs ? Set(result.resolvedClickEvents.map(\.id)) : []
         result.zoomSegments = original.zoomSegments.flatMap { segment in
             pieces(start: segment.start, end: segment.end).enumerated().map { index, piece in
                 var copy = segment
                 if index > 0 { copy.id = UUID() }
                 copy.start = piece.start; copy.end = piece.end
                 if let source = segment.automaticSource ?? (segment.kind == .automatic ? ZoomAutomaticSource(start: segment.start, targetX: segment.targetX, targetY: segment.targetY, originalEnd: segment.end) : nil) {
-                    let clicks = (source.clickIDs ?? []).filter { id in result.resolvedClickEvents.contains { $0.id == id } }
+                    let clicks = source.clickIDs?.filter { retainedClicks.contains($0) }
                     let typing = source.typingActivity?.compactMap { activity -> TypingActivity? in
                         guard let time = mappedTime(activity.time) else { return nil }
                         return .init(time: time, x: activity.x, y: activity.y)
@@ -181,11 +183,11 @@ public struct DemoTimelineEdit: Sendable {
                     copy.automaticSource = ZoomAutomaticSource(
                         start: mappedTime(source.start) ?? piece.start,
                         targetX: source.targetX, targetY: source.targetY,
-                        eventTime: source.eventTime.flatMap(mappedTime), clickIDs: source.clickIDs == nil ? nil : clicks,
+                        eventTime: source.eventTime.flatMap(mappedTime), clickIDs: clicks,
                         typingActivity: typing, originalEnd: source.originalEnd.flatMap(mappedTime) ?? piece.end)
                 }
                 copy.remapFocusPoints(from: segment, sourceStart: piece.sourceStart, sourceEnd: piece.sourceEnd)
-                copy.freezeCamera(from: segment, settings: original.settings)
+                copy.freezeCamera(from: segment, sourceStart: piece.sourceStart, settings: original.settings)
                 return copy
             }
         }.sorted { $0.start < $1.start }

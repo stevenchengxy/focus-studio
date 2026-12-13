@@ -139,7 +139,7 @@ struct AppRegression {
         precondition(reopenedBinding.wrappedValue.zoomSegments == [finalTiming])
         model.closeEditor()
         await model.flushProjectEdits()
-        EditorPlaybackRegression.run()
+        await EditorPlaybackRegression.run()
         try await ProjectLibraryRegression.run()
         try await DemoEditingRegression.run()
         try await BackgroundRenderingRegression.run()
