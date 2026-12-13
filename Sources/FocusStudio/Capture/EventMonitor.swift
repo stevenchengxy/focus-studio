@@ -77,7 +77,7 @@ public final class EventMonitor: ObservableObject {
     private let cursorKindDetector = CursorKindDetector()
     private let focusedTypingDetector = FocusedTypingDetector()
     private var typingResolver: TypingActivityResolver?
-    private var lastCursorSampleTime: TimeInterval = -.infinity
+    private var lastCursorSampleSlot: TimeInterval = -.infinity
     private var lastCursorKind: CursorKind = .arrow
     private var monitorGeneration = UUID()
     private var eventDiagnostics = EventMonitorDiagnostics()
@@ -138,7 +138,7 @@ public final class EventMonitor: ObservableObject {
         reset()
 
         self.captureRect = captureRect
-        lastCursorSampleTime = -.infinity
+        lastCursorSampleSlot = -.infinity
         lastCursorKind = .arrow
         cursorKindDetector.reset()
         focusedTypingDetector.reset()
@@ -292,7 +292,7 @@ public final class EventMonitor: ObservableObject {
     public func resume(at timestamp: TimeInterval) {
         guard isMonitoring, isPaused, pauseClock.anchor(at: timestamp) else { return }
         isPaused = false
-        lastCursorSampleTime = -.infinity
+        lastCursorSampleSlot = -.infinity
         seedCursor(at: timestamp)
     }
 
@@ -331,7 +331,7 @@ public final class EventMonitor: ObservableObject {
         typingActivity.removeAll(keepingCapacity: true)
         monotonicStartTimestamp = nil
         captureRect = nil
-        lastCursorSampleTime = -.infinity
+        lastCursorSampleSlot = -.infinity
         lastCursorKind = .arrow
         cursorKindDetector.reset()
         focusedTypingDetector.reset()
@@ -471,13 +471,21 @@ public final class EventMonitor: ObservableObject {
             at: CGPoint(x: payload.x, y: payload.y),
             uptime: payload.uptime
         )
-        let shouldStoreCursor = forceCursorSample
+        let requiredSample = forceCursorSample
+            || lastCursorSampleSlot == -.infinity
             || payload.kind == .mouseDown
             || cursorKind != lastCursorKind
             || payload.isDragging != cursorSamples.last?.isDragging
-            || relativeTime - lastCursorSampleTime >= max(0, minimumSampleInterval)
 
-        if shouldStoreCursor {
+        // A fresh 8.33 ms wait after each accepted event halves a 125 Hz
+        // stream and drops nominal 120 Hz events on uptime rounding alone.
+        // Advance a regular sampling clock, retaining the native sample time.
+        // Allow small timing jitter but never catch up with a burst of events.
+        let interval = max(0, minimumSampleInterval)
+        let elapsed = relativeTime - lastCursorSampleSlot
+        let sinceSample = relativeTime - (cursorSamples.last?.time ?? -.infinity)
+        let due = sinceSample >= interval / 2 && (interval == 0 || elapsed >= interval - min(0.001, interval / 8))
+        if requiredSample || due {
             let sample = CursorSample(
                 time: relativeTime,
                 x: point.x,
@@ -486,7 +494,8 @@ public final class EventMonitor: ObservableObject {
                 isDragging: payload.isDragging
             )
             cursorSamples.append(sample)
-            lastCursorSampleTime = relativeTime
+            lastCursorSampleSlot = requiredSample || interval == 0 || elapsed >= 2 * interval
+                ? relativeTime : lastCursorSampleSlot + interval
             lastCursorKind = cursorKind
             onCursorSample?(sample)
         }

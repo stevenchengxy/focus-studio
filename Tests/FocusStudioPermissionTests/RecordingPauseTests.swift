@@ -20,6 +20,7 @@ func recordingPauseClockFailures() -> [String] {
     clock.pause(at: 150.75)
     clock.reconcileLastSegment(duration: 0.75)
     expect(abs(clock.elapsed(at: 500) - 2.7) < 1e-9, "stop while paused must retain only active intervals")
+    expect(clock.editCutTimes == [1.95], "the join must follow encoded media, never the requested pause time")
     var many = RecordingPauseClock()
     for index in 0..<100 {
         let uptime = Double(index) * 50 + 10
@@ -28,11 +29,38 @@ func recordingPauseClockFailures() -> [String] {
         many.reconcileLastSegment(duration: 0.1)
     }
     expect(abs(many.completedDuration - 10) < 1e-8, "many short pauses must not accumulate wall-clock or frame drift")
+    expect(many.editCutTimes.count == 99, "every interior join must be retained exactly once")
     var instant = RecordingPauseClock()
     instant.anchor(at: 10)
     instant.pause(at: 10)
     instant.reconcileLastSegment(duration: 0)
     expect(instant.completedDuration == 0 && instant.anchor(at: 20), "zero-length intervals must safely allow resume")
+    instant.pause(at: 20.5)
+    instant.reconcileLastSegment(duration: 0.4)
+    instant.anchor(at: 30)
+    instant.pause(at: 30.1)
+    instant.reconcileLastSegment(duration: 0)
+    expect(instant.editCutTimes.isEmpty, "empty first and final segments cannot create phantom cuts")
+
+    // A seed less than one uptime ULP before the join would be sorted into
+    // the previous shot and sweep the pointer across the screen before Pause.
+    let resume = 12_345_678.123
+    instant.anchor(at: resume)
+    let seed = instant.mediaTime(at: resume) ?? -1
+    instant.pause(at: resume + 0.5)
+    instant.reconcileLastSegment(duration: 0.45)
+    expect(instant.editCutTimes == [0.4] && seed == 0.4, "the resumed seed belongs exactly to the new shot")
+    let raw = [
+        CursorSample(time: 0, x: 0.15, y: 0.5, isDragging: false),
+        CursorSample(time: 0.384, x: 0.35, y: 0.5, isDragging: false),
+        CursorSample(time: seed, x: 0.85, y: 0.5, isDragging: false),
+        CursorSample(time: 0.6, x: 0.74, y: 0.5, isDragging: false)
+    ]
+    let path = EditedTimelineMotion.cursorPath(samples: raw, clicks: [], duration: instant.completedDuration,
+                                               cutTimes: instant.editCutTimes, sigma: 0.085)
+    expect(TimelineMath.cursorPosition(at: 0.399, samples: path)?.x == 0.35
+        && TimelineMath.cursorPosition(at: 0.4, samples: path)?.x == 0.85,
+        "the pointer must jump at the join without borrowing motion from either shot")
     return failures
 }
 

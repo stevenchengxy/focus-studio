@@ -10,6 +10,13 @@ public struct RecordedMediaSegment: Sendable {
 /// Joins only active intervals. Passthrough preserves the captured video codec
 /// and all recorded audio tracks; no frames or silence from a pause are inserted.
 public enum RecordingSegmentAssembler {
+    // Reconcile the input clock against the same timebase as the composition.
+    // Convert the original request once per use. A CMTime → Double → CMTime
+    // round trip can shorten the segment by a tick.
+    static func insertionTime(_ duration: TimeInterval) -> CMTime {
+        CMTime(seconds: duration, preferredTimescale: 60_000)
+    }
+
     public static func playableDuration(at url: URL, requested: TimeInterval) async throws -> TimeInterval {
         guard requested.isFinite, requested >= 0 else { throw CaptureEngineError.recordingFailed("Invalid recording segment duration.") }
         let asset = AVURLAsset(url: url)
@@ -41,7 +48,7 @@ public enum RecordingSegmentAssembler {
                 throw CaptureEngineError.recordingFailed("A recording segment contains no video frames.")
             }
             let videoRange = try await video.load(.timeRange)
-            let length = CMTimeMinimum(videoRange.duration, CMTime(seconds: segment.duration, preferredTimescale: 60_000))
+            let length = CMTimeMinimum(videoRange.duration, insertionTime(segment.duration))
             guard length > .zero else { continue }
             let range = CMTimeRange(start: videoRange.start, duration: length)
             try videoTarget.insertTimeRange(range, of: video, at: cursor)

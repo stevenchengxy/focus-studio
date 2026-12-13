@@ -98,6 +98,7 @@ actor ProjectStore {
         title: String,
         cursorSamples: [CursorSample],
         clickEvents: [ClickEvent],
+        editCutTimes: [Double] = [],
         typingActivity: [TypingActivity] = [],
         eventDiagnostics: EventMonitorDiagnostics? = nil,
         settings: ProjectSettings = .init()
@@ -112,6 +113,7 @@ actor ProjectStore {
         let transformed = size.applying(transform)
         let width = max(2, Int(abs(transformed.width)).madeEven)
         let height = max(2, Int(abs(transformed.height)).madeEven)
+        let cuts = editCutTimes.filter { $0 > 0 && $0 < duration }
 
         var project = RecordingProject(
             title: title,
@@ -121,6 +123,7 @@ actor ProjectStore {
             sourceHeight: height,
             cursorSamples: cursorSamples,
             clickEvents: clickEvents,
+            editCutTimes: cuts.isEmpty ? nil : cuts,
             settings: settings
         )
         project.typingActivity = typingActivity
@@ -128,7 +131,8 @@ actor ProjectStore {
             from: clickEvents,
             duration: project.duration,
             settings: settings,
-            typingActivity: typingActivity
+            typingActivity: typingActivity,
+            discontinuities: cuts
         )
 
         let directory = try projectDirectory(for: project.id)

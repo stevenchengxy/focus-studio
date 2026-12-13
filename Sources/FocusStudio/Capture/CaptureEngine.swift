@@ -133,6 +133,7 @@ public struct RecordingResult: Sendable {
     public var sourceHeight: Int
     public var cursorSamples: [CursorSample]
     public var clickEvents: [ClickEvent]
+    public var editCutTimes: [TimeInterval]
     public var typingActivity: [TypingActivity]
     public var eventDiagnostics: EventMonitorDiagnostics
     public var target: CaptureTargetInfo
@@ -145,6 +146,7 @@ public struct RecordingResult: Sendable {
         cursorSamples: [CursorSample],
         clickEvents: [ClickEvent],
         target: CaptureTargetInfo,
+        editCutTimes: [TimeInterval] = [],
         typingActivity: [TypingActivity] = [],
         eventDiagnostics: EventMonitorDiagnostics = .init()
     ) {
@@ -154,6 +156,7 @@ public struct RecordingResult: Sendable {
         self.sourceHeight = sourceHeight
         self.cursorSamples = cursorSamples
         self.clickEvents = clickEvents
+        self.editCutTimes = editCutTimes
         self.typingActivity = typingActivity
         self.eventDiagnostics = eventDiagnostics
         self.target = target
@@ -856,6 +859,7 @@ public final class CaptureEngine: ObservableObject {
             cursorSamples: trace.cursorSamples,
             clickEvents: trace.clickEvents,
             target: target,
+            editCutTimes: pauseClock.editCutTimes,
             typingActivity: trace.typingActivity,
             eventDiagnostics: eventMonitor.diagnostics
         )
@@ -890,8 +894,9 @@ public final class CaptureEngine: ObservableObject {
             wasStoppedByUser: { self.wasStoppedByUser || bridge?.didReceiveUserStop == true }
         )
         let actual = try await RecordingSegmentAssembler.playableDuration(at: url, requested: requestedDuration)
-        if actual > 0 { recordedSegments.append(.init(url: url, duration: actual)) }
-        return actual
+        let inserted = RecordingSegmentAssembler.insertionTime(actual).seconds
+        if inserted > 0 { recordedSegments.append(.init(url: url, duration: actual)) }
+        return inserted
     }
 
     /// Aborts a recording the user never saw: a lost start-up race or a failed
