@@ -143,8 +143,8 @@ struct ZoomCameraPath {
         return result
     }
 
-    func evaluate(at time: Double) -> (state: ZoomState, followSpeed: Double) {
-        guard time.isFinite else { return (ZoomState(), settings.resolvedZoomFollowSpeed) }
+    func evaluate(at time: Double) -> (state: ZoomState, followSpeed: Double, panTarget: SIMD2<Double>?) {
+        guard time.isFinite else { return (ZoomState(), settings.resolvedZoomFollowSpeed, nil) }
         let end = partition(count: sections.count) { sections[$0].start <= time }
         let first = partition(count: end) { prefixEnds[$0] < time }
         // An isolated instant block includes its last frame. At a join the
@@ -153,6 +153,7 @@ struct ZoomCameraPath {
         var scale = 1.0, x = 0.5, y = 0.5, progress = 0.0, focusCoverage = 0.0
         var motion = SIMD3<Double>.zero
         var speed = settings.resolvedZoomFollowSpeed
+        var panTarget: SIMD2<Double>?
         var previous: (x: Double, y: Double, end: Double)?
         for index in first..<end {
             let section = sections[index]
@@ -166,6 +167,7 @@ struct ZoomCameraPath {
             y += (layer.y - y) * focus
             motion += (layer.motion - motion) * amount
             if focus > 0 {
+                panTarget = layer.panTarget
                 let retained = (1 - focus) * focusCoverage
                 focusCoverage = retained + focus
                 speed = retained == 0 ? layer.speed : speed + (layer.speed - speed) * (focus / focusCoverage)
@@ -174,13 +176,14 @@ struct ZoomCameraPath {
         }
         return (ZoomState(scale: scale, centerX: TimelineMath.clampedFocus(x, scale: scale),
                           centerY: TimelineMath.clampedFocus(y, scale: scale), progress: progress,
-                          rotationRadians: motion.x, offsetX: motion.y, offsetY: motion.z), speed)
+                          rotationRadians: motion.x, offsetX: motion.y, offsetY: motion.z), speed, panTarget)
     }
 }
 
 private struct CameraContribution {
     let scale, x, y, speed, amount, focus: Double
     let motion: SIMD3<Double>
+    var panTarget: SIMD2<Double>?
 }
 
 /// Only the latest automatic focus owns the shot. Its exit returns directly
@@ -265,7 +268,8 @@ private struct AutomaticShot {
         let pose = move.pose(at: time, style: style)
         return CameraContribution(scale: max(1, pose.x), x: pose.y, y: pose.z,
                                   speed: pose.w.clamped(to: ProjectSettings.zoomFollowSpeedRange),
-                                  amount: weight, focus: weight, motion: move.motion(at: time, settings: settings))
+                                  amount: weight, focus: weight, motion: move.motion(at: time, settings: settings),
+                                  panTarget: SIMD2(move.target.y, move.target.z))
     }
 }
 

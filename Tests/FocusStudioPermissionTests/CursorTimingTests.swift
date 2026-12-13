@@ -44,8 +44,9 @@ func cursorTimingFailures() -> [String] {
 
         // Either a one-pixel departure or a larger first step with the
         // same direction and speed as the next observation.
-        for step in [0.001, 0.9 / Double(max(60, hz))] {
-            let dropdown = leg(0.6, 1, 0.5 + step, 0.86).map {
+        let rate = Double(max(60, hz))
+        for (step, duration) in [(0.001, 0.4), (0.9 / rate, 0.4), (3 / rate, 0.12)] {
+            let dropdown = leg(0.6, 0.6 + duration, 0.5 + step, 0.86).map {
                 CursorSample(time: $0.time, x: 0.8, y: $0.x, isDragging: false)
             }
             let menu = finish(approach + dropdown)
@@ -56,6 +57,23 @@ func cursorTimingFailures() -> [String] {
             expect(point(menu, 0.64).y > 0.501, "the menu departure needs no click")
             expect(zip(menu, menu.dropFirst()).allSatisfy { $0.time < $1.time }, "pause boundaries stay ordered")
         }
+
+        // A brief, deliberate visit leaves no click or hover to anchor it.
+        // Exercise an isolated event burst and a trace with repeated rest samples.
+        let visit = leg(1, 1.10, 0.14, 0.84) + leg(1.10, 1.20, 0.84, 0.14).dropFirst()
+        let rests = Array(leg(0, 1, 0.14, 0.14).dropLast()) + visit + Array(leg(1.20, 2, 0.14, 0.14).dropFirst())
+        let repeated = visit + visit.dropFirst().map {
+            CursorSample(time: $0.time + 0.2, x: $0.x, y: $0.y, isDragging: false)
+        }
+        for raw in [visit, rests, repeated] {
+            let path = finish(raw)
+            expect(point(path, 1.10).x > 0.83, "a fast out-and-back must visit the far control at \(hz) Hz")
+            expect(abs(point(path, 1.20).x - 0.14) < 0.001, "an unclicked return must settle on time")
+        }
+        expect(point(finish(repeated), 1.30).x > 0.83, "a second fast visit must not erase the first")
+        var spike = visit
+        for i in spike.indices where i != spike.count / 2 { spike[i].x = 0.14 }
+        expect(finish(spike).allSatisfy { $0.x < 0.27 }, "a single input spike is not a visit")
 
         let dense = leg(0, 1.1, 0.5, 0.5) + leg(1.1, 1.75, 0.5, 0.6).dropFirst() + leg(1.75, 2.2, 0.6, 0.6).dropFirst()
         let stopped = finish(dense, clicks: [.init(time: 0.1, x: 0.5, y: 0.5, button: .left)])

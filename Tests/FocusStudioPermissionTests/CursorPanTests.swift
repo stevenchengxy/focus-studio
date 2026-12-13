@@ -61,6 +61,34 @@ func cursorPanFailures() -> [String] {
                    "a later focus should settle exactly at its reachable destination")
         }
     }
+    // While the second click's focus is still easing in, move again without
+    // clicking. The earlier focus must not drag the image the wrong way or
+    // wait until the handoff ends to start a second pan.
+    for (clicked, hovered) in [(0.80, 0.35), (0.44, 0.65)] {
+        for mirror in [false, true] {
+            func x(_ value: Double) -> Double { mirror ? 1 - value : value }
+            let defaults = ProjectSettings()
+            let clicks = [ClickEvent(time: 0.1, x: x(0.2), y: 0.5, button: .left),
+                          ClickEvent(time: 1.45, x: x(clicked), y: 0.5, button: .left)]
+            let cues = TimelineMath.generateZoomSegments(from: clicks, duration: 6, settings: defaults)
+            let raw = (0...480).map { i -> CursorSample in
+                let time = Double(i) / 120
+                let approach = ((time - 1.2) / 0.25).clamped(to: 0...1)
+                let exit = ((time - 1.55) / 0.30).clamped(to: 0...1)
+                let p = 0.2 + (clicked - 0.2) * approach + (hovered - clicked) * exit
+                return .init(time: time, x: x(p), y: 0.5, isDragging: false)
+            }
+            let cursor = CursorMotion.smoothedPath(samples: raw, clicks: clicks, sigma: 0.085)
+            let follow = CursorFollow.offsets(duration: 6, segments: cues, settings: defaults,
+                                              cursor: cursor, strength: defaults.resolvedZoomFollowsCursor)
+            func center(_ t: Double) -> Double {
+                let base = TimelineMath.zoomState(at: t, segments: cues, settings: defaults)
+                return x(base.centerX + CursorFollow.offset(at: t, samples: follow).dx)
+            }
+            expect(abs(center(2.3) - hovered) < 0.10, "follow the unclicked destination during a focus handoff")
+            expect(abs(center(2.5) - center(3.3)) < 0.02, "no second pan after a hover has settled")
+        }
+    }
     // Fast strokes can cover as much distance per tick as an isolated sample
     // jump. Exercise the delivered pointer and lens together, including exit.
     func sweep(from start: Double, to end: Double, duration: Double, scale: Double,
@@ -122,6 +150,14 @@ func cursorPanFailures() -> [String] {
     for magnification in [1.75, 2.5] {
         _ = sweep(from: 0.15, to: 0.95, duration: 0.14, scale: magnification, click: true)
         _ = sweep(from: 0.85, to: 0.05, duration: 0.14, scale: magnification, click: true)
+    }
+    // The old edge filter anticipated an upcoming flick by 320 px, dragging
+    // the resting arrow backwards. At default zoom keep lead below 5%.
+    for (from, to) in [(0.15, 0.95), (0.85, 0.05)] {
+        let centers = sweep(from: from, to: to, duration: 17.0 / 120, scale: 1.75)
+        let resting = from < 0.5 ? 960.0 : 1.75 * 1920 - 960
+        expect(centers.prefix(7).allSatisfy { abs($0 - resting) < 0.05 * 1920 },
+               "do not move the lens across a stationary control ahead of a fast sweep")
     }
     let flick = sweep(from: 0.15, to: 0.95, duration: 0.14, scale: 3, click: true)
     let flickSpeeds = zip(flick, flick.dropFirst()).map { $1 - $0 }

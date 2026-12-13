@@ -104,11 +104,23 @@ public enum CursorMotion {
             let distance = hypot(dx, dy)
             if distance > 0.003 {
                 // A larger first step needs support from the next move.
-                guard after, b.isDragging == false, distance <= 0.015 + 1e-9 else { continue }
+                guard after, b.isDragging == false else { continue }
                 let next = samples[i + 2]
                 let nx = next.x - b.x, ny = next.y - b.y
                 let stride = hypot(nx, ny)
                 guard distance <= stride * 1.25, dx * nx + dy * ny >= distance * stride * 0.8 else { continue }
+                // A fast departure after hovering on a menu can span many pixels
+                // in one sample. Require a second aligned, closely spaced step
+                // before treating the gap as a hold rather than missing data.
+                if distance > 0.015 + 1e-9 {
+                    guard i + 3 < samples.count, distance <= 0.08 else { continue }
+                    let last = samples[i + 3]
+                    let lx = last.x - next.x, ly = last.y - next.y
+                    let length = hypot(lx, ly)
+                    guard next.isDragging == false, last.isDragging == false,
+                          last.time - next.time <= 0.05, length >= distance * 0.5,
+                          lx * nx + ly * ny >= length * stride * 0.8 else { continue }
+                }
             }
             var hold = a
             hold.time = b.time - 1 / 60
@@ -253,32 +265,42 @@ public enum CursorMotion {
     /// A free move may visit a control and immediately double back without
     /// clicking or dwelling there. Keep one apex per sustained reversal.
     private static func turnarounds(_ samples: [CursorSample]) -> [CursorSample] {
-        guard samples.count >= 5, samples.last!.time - samples[0].time >= 0.24 else { return [] }
+        guard samples.count >= 5 else { return [] }
         let window = 0.20
         var left = 0, right = 0
+        var nearLeft = 0, nearRight = 0
         var turns: [CursorSample] = []
         var bestScore = 0.0
         for index in 2..<(samples.count - 2) {
             let p = samples[index]
             while left < index, samples[left + 1].time <= p.time - window + 1e-9 { left += 1 }
             while right + 1 < samples.count, samples[right].time < p.time + window - 1e-9 { right += 1 }
-            let a = samples[left], b = samples[right]
-            guard p.time - a.time >= 0.12, b.time - p.time >= 0.12 else { continue }
-            let ax = p.x - a.x, ay = p.y - a.y, bx = p.x - b.x, by = p.y - b.y
-            let incoming = hypot(ax, ay), outgoing = hypot(bx, by)
-            // Substantial displacement on both sides and a heading change
-            // of at least 120 degrees. Ordinary bends still straighten.
-            guard min(incoming, outgoing) >= 0.04,
-                  ax * bx + ay * by >= 0.5 * incoming * outgoing else { continue }
-            // The neighbouring observations must support both directions,
-            // even when the apex or one edge of the window is an outlier.
-            let before = samples[index - 1], after = samples[index + 1]
-            guard ax * (p.x - before.x) + ay * (p.y - before.y) >= 0,
-                  bx * (p.x - after.x) + by * (p.y - after.y) >= 0,
-                  hypot(p.x - before.x, p.y - before.y) < incoming * 0.4,
-                  hypot(p.x - after.x, p.y - after.y) < outgoing * 0.4 else { continue }
-            let score = incoming + outgoing
-            if let last = turns.last, p.time - last.time < window {
+            // A 200 ms window can span two back-to-back reversals and see
+            // identical endpoints. Check a shorter window too, requiring
+            // stronger evidence to distinguish a fast visit from hand jitter.
+            while nearLeft < index, samples[nearLeft + 1].time <= p.time - window / 2 + 1e-9 { nearLeft += 1 }
+            while nearRight + 1 < samples.count, samples[nearRight].time < p.time + window / 2 - 1e-9 { nearRight += 1 }
+            func turnScore(_ lower: Int, _ upper: Int, fast: Bool) -> Double? {
+                let a = samples[lower], b = samples[upper]
+                guard min(p.time - a.time, b.time - p.time) >= (fast ? 0.06 : 0.12),
+                      !fast || (index - lower >= 3 && upper - index >= 3) else { return nil }
+                let ax = p.x - a.x, ay = p.y - a.y, bx = p.x - b.x, by = p.y - b.y
+                let incoming = hypot(ax, ay), outgoing = hypot(bx, by)
+                // At least a 120 degree turn with support on both sides.
+                // Reject isolated spikes, even in an otherwise straight sweep.
+                let before = samples[index - 1], after = samples[index + 1]
+                guard min(incoming, outgoing) >= (fast ? 0.08 : 0.04),
+                      ax * bx + ay * by >= 0.5 * incoming * outgoing,
+                      ax * (p.x - before.x) + ay * (p.y - before.y) >= 0,
+                      bx * (p.x - after.x) + by * (p.y - after.y) >= 0,
+                      hypot(p.x - before.x, p.y - before.y) < incoming * 0.4,
+                      hypot(p.x - after.x, p.y - after.y) < outgoing * 0.4 else { return nil }
+                return incoming + outgoing
+            }
+            guard let score = turnScore(left, right, fast: false)
+                ?? turnScore(nearLeft, nearRight, fast: true) else { continue }
+            if let last = turns.last, p.time - last.time < window,
+               p.time - last.time < 0.06 || hypot(p.x - last.x, p.y - last.y) < 0.08 {
                 guard score > bestScore else { continue }
                 turns[turns.count - 1] = p
             } else {
@@ -521,15 +543,24 @@ public enum CursorFollow {
         // fraction of the earlier pan. Adding both motions overshoots; simply
         // releasing the pan first would pull the picture backwards. Use the
         // reachable destination so a pointer near a source edge works too.
-        mutating func rebase(by delta: Double, pointer: Double, bounds: ClosedRange<Double>, travel: Double) {
+        mutating func rebase(by delta: Double, pointer: Double, bounds: ClosedRange<Double>, travel: Double,
+                             following: Bool) {
             guard delta != 0 else { return }
+            if let previousPointer { self.previousPointer = previousPointer - delta * travel }
+            // An earlier click may still be easing right when the user has
+            // already moved back left. Keep the current absolute framing and
+            // spring momentum instead of pulling both towards the stale click.
+            if following, travel == 1, delta * (pointer + delta) < 0 {
+                position = (position - delta).clamped(to: bounds)
+                target = (target - delta).clamped(to: bounds)
+                return
+            }
             let remaining = pointer.clamped(to: bounds) + delta
             let span = max(abs(remaining), abs(position), abs(target), abs(delta))
             let retained = 1 - abs(delta) / span
             position *= retained
             target *= retained
             velocity *= retained
-            if let previousPointer { self.previousPointer = previousPointer - delta * travel }
         }
 
         mutating func hold(at value: Double) {
@@ -678,8 +709,14 @@ public enum CursorFollow {
                 let bounds = frame.half...(1 - frame.half)
                 let lower = (frame.pointer - margin).clamped(to: bounds)
                 let upper = (frame.pointer + margin).clamped(to: bounds)
-                frames[index].range = lower...upper
-                frames[index].position = desired.clamped(to: lower...upper)
+                var range = lower...upper
+                if travel == 1, let lead = anticipationLimit(at: index) {
+                    let start = (frame.center - lead).clamped(to: range)
+                    let end = (frame.center + lead).clamped(to: range)
+                    range = start...end
+                }
+                frames[index].range = range
+                frames[index].position = desired.clamped(to: range)
 
                 // A pointwise clamp leaves a sharp kink on the frame where
                 // the pointer hits the margin. Repair only its neighbourhood.
@@ -702,6 +739,28 @@ public enum CursorFollow {
             for (index, frame) in frames.enumerated() where frame.position != frame.center {
                 result[first + index][keyPath: axis] = frame.position - frame.base
             }
+        }
+
+        /// Looking ahead smooths an edge correction but can also drag a resting
+        /// pointer backwards. Bound both the filter and its subsequent repair.
+        /// At default zoom allow up to 4% of the viewport in the last 100 ms.
+        /// A 3× shot needs more runway to keep a fast stroke in view.
+        private func anticipationLimit(at index: Int) -> Double? {
+            let horizon = Self.radius / 2
+            let frame = frames[index]
+            guard index >= horizon else { return nil }
+            for i in (index - horizon)..<index {
+                guard frames[i].half == frame.half,
+                      abs(frames[i].pointer - frame.pointer) < 0.001,
+                      abs(frames[i].center - frame.center) < 0.005 else { return nil }
+            }
+            var rest = 0
+            while rest < horizon, index + rest + 1 < frames.count,
+                  abs(frames[index + rest + 1].pointer - frame.pointer) < 0.001 { rest += 1 }
+            let ramp = 1 - Double(rest) / Double(horizon)
+            let magnification = 0.5 / frame.half
+            let tight = TimelineMath.smootherStep((magnification - 1.75) / (3 - 1.75))
+            return frame.half * (0.08 * ramp * ramp + 0.44 * tight)
         }
 
         // A causal spring keeps travelling after the arrow stops. For a confirmed
@@ -854,7 +913,7 @@ public enum CursorFollow {
                 nextCue += 1
             }
             active.removeAll { $0.end < time }
-            let (zoom, followSpeed) = camera.evaluate(at: time)
+            let (zoom, followSpeed, panTarget) = camera.evaluate(at: time)
             let crossedCut = nextCut < cuts.count && cuts[nextCut] <= time
             while nextCut < cuts.count, cuts[nextCut] <= time { nextCut += 1 }
             let available = cursorIsAvailable?(time) ?? true
@@ -889,8 +948,10 @@ public enum CursorFollow {
                     && (zoom.centerX != previous.centerX || zoom.centerY != previous.centerY)
                 let followTransition = automatic && (movedDuringTransition || (handoff && (x.isFraming || y.isFraming)))
                 if handoff, let pointer {
-                    x.rebase(by: zoom.centerX - previous.centerX, pointer: pointer.x - zoom.centerX, bounds: xBounds, travel: travel)
-                    y.rebase(by: zoom.centerY - previous.centerY, pointer: pointer.y - zoom.centerY, bounds: yBounds, travel: travel)
+                    x.rebase(by: zoom.centerX - previous.centerX, pointer: pointer.x - zoom.centerX,
+                             bounds: xBounds, travel: travel, following: followTransition)
+                    y.rebase(by: zoom.centerY - previous.centerY, pointer: pointer.y - zoom.centerY,
+                             bounds: yBounds, travel: travel, following: followTransition)
                 }
                 if transitioning && !followTransition {
                     followSince = nil
@@ -913,12 +974,20 @@ public enum CursorFollow {
                 } else if let pointer {
                     if followSince == nil { followSince = time }
                     let engage = TimelineMath.smootherStep((time - (followSince ?? time)) / 0.10)
-                    // A zoom entrance or automatic pan is already carrying the
-                    // scene. Only intervene near the visible edge until it settles.
-                    let panTrigger = transitioning ? limit - framingSlack : trigger
-                    x.track((pointer.x - zoom.centerX) * travel, half: half, trigger: panTrigger, limit: limit,
+                    // A click pan already carries the lens to the pressed control.
+                    // Resume normal tracking on axes that leave that destination,
+                    // without accelerating the click itself or waiting for it to end.
+                    func panTrigger(_ coordinate: Double, _ target: Double?) -> Double {
+                        guard transitioning else { return trigger }
+                        if handoff, travel == 1, let target,
+                           abs(coordinate.clamped(to: half...(1 - half)) - target) > half * trigger {
+                            return trigger
+                        }
+                        return limit - framingSlack
+                    }
+                    x.track((pointer.x - zoom.centerX) * travel, half: half, trigger: panTrigger(pointer.x, panTarget?.x), limit: limit,
                             bounds: xBounds, time: time, dt: dt * engage, speed: followSpeed)
-                    y.track((pointer.y - zoom.centerY) * travel, half: half, trigger: panTrigger, limit: limit,
+                    y.track((pointer.y - zoom.centerY) * travel, half: half, trigger: panTrigger(pointer.y, panTarget?.y), limit: limit,
                             bounds: yBounds, time: time, dt: dt * engage, speed: followSpeed)
                 } else {
                     // A cropped-out pointer supplies no evidence for a pending pan.
