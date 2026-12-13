@@ -64,6 +64,15 @@ func zoomFocusPointEditFailures() -> [String] {
                && split.zoomSegments.last?.targetX == 0.875
                && split.zoomSegments.last?.automaticSource?.focusPoints == [.init(offset: 2, x: 0.625, y: 0.625)],
                "A pivot exactly at a split becomes the incoming anchor without a duplicate pan")
+        for frame in 0...480 {
+            let time = Double(frame) / 60
+            let a = TimelineMath.zoomState(at: time, segments: project.zoomSegments, settings: project.settings)
+            let b = TimelineMath.zoomState(at: time, segments: split.zoomSegments, settings: split.settings)
+            if abs(a.scale - b.scale) + abs(a.centerX - b.centerX) + abs(a.centerY - b.centerY) > 1e-8 {
+                failures.append("Splitting at a pivot changed the rendered camera at \(time)s")
+                break
+            }
+        }
         var tied = project
         tied.zoomSegments[0].automaticSource?.focusPoints = [.init(offset: 0, x: 0.75, y: 0.5)]
         let intact = edit.remap(tied, sourceVideoPath: "/tied.mov")

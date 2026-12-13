@@ -7,6 +7,7 @@ struct ZoomCameraPath {
         let cue: ZoomSegment
         let timing: ResolvedZoomTiming
         let automatic: AutomaticShot?
+        let strength: Double
         var start: Double { timing.start }
         var end: Double { timing.end }
 
@@ -15,6 +16,19 @@ struct ZoomCameraPath {
             let hasPans = !cue.isInstant && cue.automaticSource?.focusPoints?.isEmpty == false
             automatic = cues.count > 1 || hasPans ? AutomaticShot(cues, settings: settings) : nil
             timing = automatic?.timing ?? ZoomTiming.resolve(cue, settings: settings)
+            // A click just before a cut can squeeze a whole in/hold/out into
+            // a handful of frames. Ease the travel of that shot toward zero
+            // without changing its editable scale or its captured clicks.
+            // Judge the whole shot, never the time left after its last click.
+            if cues.count == 1, cue.automaticEntrance != nil, cue.automaticSource?.eventTime != nil,
+               cue.motionPreset == .classic, cue.scale == settings.zoomScale,
+               timing.easeIn > 0, timing.easeOut > 0,
+               timing.easeIn < settings.zoomEaseIn, timing.easeOut < settings.zoomEaseOut {
+                let fullTravelTime = min(1.5, settings.zoomEaseIn + settings.zoomEaseOut)
+                strength = TimelineMath.smootherStep(timing.duration / fullTravelTime)
+            } else {
+                strength = 1
+            }
         }
 
         func contribution(at time: Double, settings: ProjectSettings,
@@ -48,7 +62,7 @@ struct ZoomCameraPath {
 
     init(segments: [ZoomSegment], settings: ProjectSettings, discontinuities: [Double] = []) {
         self.settings = settings
-        let cues = segments.filter {
+        let sorted = segments.filter {
             $0.isEnabled && $0.start.isFinite && $0.end.isFinite && $0.end > max(0, $0.start)
                 && $0.targetX.isFinite && $0.targetY.isFinite && $0.scale.isFinite
         }.sorted {
@@ -59,6 +73,7 @@ struct ZoomCameraPath {
         }
         hardCuts = Set(discontinuities.filter(\.isFinite))
         let cuts = hardCuts.sorted()
+        let cues = Self.joinSplitZooms(sorted, cuts: hardCuts)
         var paths: [Section] = []
         var first = 0, nextCut = 0
         // Manual and instantaneous cues are independent layers. Only the link
@@ -85,6 +100,49 @@ struct ZoomCameraPath {
         prefixEnds = paths.map { end = max(end, $0.end); return end }
     }
 
+    /// Split clips stay independently editable. Compile one camera move only
+    /// when both the source and edited timeline still run continuously.
+    private static func joinSplitZooms(_ cues: [ZoomSegment], cuts: Set<Double>) -> [ZoomSegment] {
+        guard cues.contains(where: { $0.automaticSource?.splitOrigin != nil }) else { return cues }
+        var result: [ZoomSegment] = []
+        var indices: [UUID: Int] = [:]
+        for cue in cues {
+            guard let link = cue.automaticSource?.splitOrigin else { result.append(cue); continue }
+            if let i = indices[link.id], let first = result[i].automaticSource?.splitOrigin,
+               abs(cue.start - result[i].end) < 1e-6,
+               abs(link.offset - first.offset - (cue.start - result[i].start)) < 1e-6,
+               !cuts.contains(where: { abs($0 - cue.start) < 1e-6 }),
+               !cue.isInstant, !result[i].isInstant,
+               result[i].scale == cue.scale, result[i].motionPreset == cue.motionPreset,
+               result[i].zoomFollowSpeed == cue.zoomFollowSpeed, result[i].automaticEntrance == cue.automaticEntrance,
+               result[i].zoomEaseIn == cue.zoomEaseIn, result[i].zoomEaseOut == cue.zoomEaseOut {
+                let delta = cue.start - result[i].start
+                var points = result[i].automaticSource?.focusPoints ?? []
+                let x = points.last?.x ?? result[i].targetX
+                let y = points.last?.y ?? result[i].targetY
+                // A pivot exactly on the split became the right piece's anchor.
+                if link.startsAtPivot || (x == cue.targetX && y == cue.targetY) {
+                    if link.startsAtPivot { points.append(.init(offset: delta, x: cue.targetX, y: cue.targetY)) }
+                    for point in cue.automaticSource?.focusPoints ?? [] {
+                        points.append(.init(offset: delta + point.offset, x: point.x, y: point.y))
+                    }
+                    result[i].automaticSource?.focusPoints = points.isEmpty ? nil : points
+                    if result[i].automaticSource?.eventTime == nil {
+                        result[i].automaticSource?.eventTime = cue.automaticSource?.eventTime
+                    }
+                    if result[i].automaticSource?.typingActivity?.isEmpty != false {
+                        result[i].automaticSource?.typingActivity = cue.automaticSource?.typingActivity
+                    }
+                    result[i].end = cue.end
+                    continue
+                }
+            }
+            indices[link.id] = result.count
+            result.append(cue)
+        }
+        return result
+    }
+
     func evaluate(at time: Double) -> (state: ZoomState, followSpeed: Double) {
         guard time.isFinite else { return (ZoomState(), settings.resolvedZoomFollowSpeed) }
         let end = partition(count: sections.count) { sections[$0].start <= time }
@@ -100,15 +158,17 @@ struct ZoomCameraPath {
             let section = sections[index]
             guard time < section.end || (time == section.end && !beginsShot) else { continue }
             let layer = section.contribution(at: time, settings: settings, after: previous)
-            scale += (layer.scale - scale) * layer.amount
-            progress += (1 - progress) * layer.amount
-            x += (layer.x - x) * layer.focus
-            y += (layer.y - y) * layer.focus
-            motion += (layer.motion - motion) * layer.amount
-            if layer.focus > 0 {
-                let retained = (1 - layer.focus) * focusCoverage
-                focusCoverage = retained + layer.focus
-                speed = retained == 0 ? layer.speed : speed + (layer.speed - speed) * (layer.focus / focusCoverage)
+            let amount = layer.amount * section.strength
+            let focus = layer.focus * section.strength
+            scale += (layer.scale - scale) * amount
+            progress += (1 - progress) * amount
+            x += (layer.x - x) * focus
+            y += (layer.y - y) * focus
+            motion += (layer.motion - motion) * amount
+            if focus > 0 {
+                let retained = (1 - focus) * focusCoverage
+                focusCoverage = retained + focus
+                speed = retained == 0 ? layer.speed : speed + (layer.speed - speed) * (focus / focusCoverage)
             }
             previous = (layer.x, layer.y, section.end)
         }

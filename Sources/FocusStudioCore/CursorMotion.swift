@@ -92,7 +92,7 @@ public enum CursorMotion {
             // Bound the search even for unusually dense imported metadata.
             while upper + 1 < samples.count && upper - lower < 256 {
                 let next = samples[upper + 1]
-                guard next.isDragging == false, next.cursorKind == first.cursorKind,
+                guard next.isDragging == false,
                       next.time - first.time <= 2,
                       hypot(max(xmax, next.x) - min(xmin, next.x), max(ymax, next.y) - min(ymin, next.y)) <= radius * 2 else { break }
                 travel += hypot(next.x - samples[upper].x, next.y - samples[upper].y)
@@ -151,6 +151,23 @@ public enum CursorMotion {
         return result
     }
 
+    /// Join two half smoother-step curves with a constant-speed middle. A
+    /// short move keeps the full original ease. On long moves, accelerating
+    /// for half the journey makes the pointer trail the recorded action.
+    private static func glidePhase(_ progress: Double, duration: Double, sigma: Double) -> Double {
+        let ramp = min(0.5, max(0.10, 2 * sigma) / duration)
+        guard ramp < 0.5 else { return TimelineMath.smootherStep(progress) }
+        // The derivative of smootherStep at its midpoint is 15/8.
+        let rampDistance = ramp * 8 / 15
+        let totalDistance = 2 * rampDistance + (1 - 2 * ramp)
+        let edge = min(progress, 1 - progress)
+        let distance = edge < ramp
+            ? 2 * rampDistance * TimelineMath.smootherStep(edge / (2 * ramp))
+            : rampDistance + (edge - ramp)
+        let phase = distance / totalDistance
+        return progress <= 0.5 ? phase : 1 - phase
+    }
+
     private static func finishContinuousSpan(
         _ samples: [CursorSample], clickTimes: Set<Double>, sigma: Double
     ) -> [CursorSample] {
@@ -160,8 +177,7 @@ public enum CursorMotion {
         for index in samples.indices {
             let sample = samples[index]
             if clickTimes.contains(sample.time)
-                || (index > 0 && (sample.isDragging != samples[index - 1].isDragging
-                    || sample.cursorKind != samples[index - 1].cursorKind)) {
+                || (index > 0 && sample.isDragging != samples[index - 1].isDragging) {
                 anchors[sample.time] = sample
                 fixedPositions.insert(sample.time)
             }
@@ -185,6 +201,11 @@ public enum CursorMotion {
             }
         }
         let knots = anchors.values.sorted { $0.time < $1.time }
+        // Crossing a link or text field is not a stop. Confirmed shape
+        // changes still protect the observed route through those controls.
+        let changes = kindChangeIndices(samples)
+        var nextChange = 0
+        var kind = first.cursorKind
         var output: [CursorSample] = []
         var dwellIndex = 0
         sampleIndex = 0
@@ -201,12 +222,15 @@ public enum CursorMotion {
             let dragging = observed.isDragging == true
             let distance = hypot(b.x - a.x, b.y - a.y)
             let duration = b.time - a.time
-            // Only confirmed free-arrow travel is replanned. Shape changes,
-            // pauses, scrolling/unknown metadata and button transitions already
-            // split this interval. Long continuous gestures retain their route;
-            // they are not assumed to be one reposition. Dragging stays verbatim.
+            while nextChange < changes.count, samples[changes[nextChange]].time <= a.time {
+                kind = samples[changes[nextChange]].cursorKind
+                nextChange += 1
+            }
+            let freeArrow = kind == .arrow && (nextChange == changes.count || samples[changes[nextChange]].time >= b.time)
+            // Only confirmed free-arrow travel is replanned. Long gestures
+            // and unknown button states retain their route. Dragging stays verbatim.
             let glide = !dragging && !dwelling && observed.isDragging == false
-                && observed.cursorKind == .arrow && duration >= 0.12 && duration <= 2.5 && distance >= 0.012
+                && freeArrow && duration >= 0.12 && duration <= 2.5 && distance >= 0.012
             if dragging {
                 for point in raw where output.last?.time != point.time { output.append(point) }
                 continue
@@ -220,7 +244,10 @@ public enum CursorMotion {
                     let progress = ((time - a.time) / duration).clamped(to: 0...1)
                     // Slow, deliberate movements keep their linear pacing; a
                     // normal reposition gets one ease-in/out for the WHOLE leg.
-                    let phase = glide && distance / duration < 0.05 ? progress : TimelineMath.smootherStep(progress)
+                    let phase: Double
+                    if dwelling { phase = TimelineMath.smootherStep(progress) }
+                    else if distance / duration < 0.05 { phase = progress }
+                    else { phase = glidePhase(progress, duration: duration, sigma: sigma) }
                     point.x = a.x + (b.x - a.x) * phase
                     point.y = a.y + (b.y - a.y) * phase
                 }
@@ -229,7 +256,7 @@ public enum CursorMotion {
             if !dwelling && !glide {
                 // Shape is not an instruction to replay hand jitter. Hands and
                 // I-beams receive a lighter filter, with the original shape times.
-                let width = observed.cursorKind == .arrow ? sigma : min(sigma, 0.045)
+                let width = freeArrow ? sigma : min(sigma, 0.045)
                 let radius = max(1, Int((3 * width * pathSampleRate).rounded()))
                 let kernel = (-radius...radius).map { exp(-0.5 * pow(Double($0) / pathSampleRate / width, 2)) }
                 let total = kernel.reduce(0, +)
@@ -346,7 +373,9 @@ public enum CursorFollow {
         private var pendingSince = 0.0
         private var advancingSince: Double?
         private var previousPointer: Double?
+        private var previousAdvance = 0.0
         private var catchingJump = false
+        private(set) var reachedEdge = false
 
         var isFraming: Bool { position != 0 || target != 0 }
 
@@ -374,18 +403,20 @@ public enum CursorFollow {
         mutating func track(_ pointer: Double, half: Double, trigger: Double, limit: Double,
                             bounds: ClosedRange<Double>, time: Double, dt: Double, speed: Double) {
             target = target.clamped(to: bounds)
-            // A sparse observation can jump more than 10% of the viewport in
-            // a single camera sample. Give it time to persist before treating
-            // it as a new destination, even if it landed off screen.
-            if abs(pointer - position) <= half * limit {
+            // A fast continuous stroke may also cover 10% of the viewport per
+            // tick. Only delay isolated jumps, never a sustained outward move.
+            let advance = pointer - (previousPointer ?? pointer)
+            let continuous = advance * previousAdvance > 0
+                && max(abs(advance), abs(previousAdvance)) <= 2.5 * min(abs(advance), abs(previousAdvance))
+            previousAdvance = advance
+            previousPointer = pointer
+            if abs(pointer - position) <= half * limit || continuous {
                 catchingJump = false
-            } else if let previousPointer, !catchingJump, abs(pointer - previousPointer) > half * 0.20 {
+            } else if !catchingJump, abs(advance) > half * 0.20 {
                 catchingJump = true
                 direction = 0
                 pendingDirection = 0
             }
-            let advance = pointer - (previousPointer ?? pointer)
-            previousPointer = pointer
 
             // Measure intent against the planned composition, so the same
             // gesture makes one decision even at a slow user-selected pan speed.
@@ -439,9 +470,87 @@ public enum CursorFollow {
             // Blend into the edge constraint and carry that velocity into the
             // next spring step. A hard projection here kinks a steady sweep.
             let safe = catchingJump ? eased : eased + (edge - eased) * -expm1(-dt * 72)
+            reachedEdge = continuous && safe != eased
             if safe != eased { velocity = (safe - position) / dt }
             position = safe.clamped(to: bounds)
             if position != safe { velocity = 0 }
+        }
+    }
+
+    // The spring prioritizes visibility when a fast sweep reaches the edge.
+    // Since the footage is already recorded we can distribute that correction
+    // over the approach and the stop. Filter the combined camera centre, so
+    // an authored pan and its follow offset do not compete during handoff.
+    private struct EdgePan {
+        private static let radius = Int(CursorFollow.sampleRate * 0.20)
+        private static let normal = window(radius: radius)
+        private static let fast = window(radius: Int((CursorFollow.sampleRate * 0.08).rounded()))
+        private static func window(radius: Int) -> [Double] {
+            (-radius...radius).map { tick in
+                (1 + cos(.pi * Double(tick) / Double(radius))) / (2 * Double(radius))
+            }
+        }
+
+        private struct Frame {
+            let center: Double
+            let base: Double
+            let half: Double
+            let pointer: Double
+        }
+        private var frames: [Frame] = []
+        private var contacts: [Int] = []
+
+        mutating func append(_ axis: FramingAxis, base: Double, half: Double, pointer: Double) {
+            if axis.reachedEdge { contacts.append(frames.count) }
+            frames.append(Frame(center: base + axis.position, base: base, half: half, pointer: pointer))
+        }
+
+        mutating func finish(into result: inout [Sample], axis: WritableKeyPath<Sample, Double>) {
+            guard !frames.isEmpty else { return }
+            defer {
+                frames.removeAll(keepingCapacity: true)
+                contacts.removeAll(keepingCapacity: true)
+            }
+            guard frames.count > 1, !contacts.isEmpty else { return }
+            let first = result.count - frames.count
+            var next = 0
+            let radius = Self.radius
+            for index in frames.indices {
+                while next + 1 < contacts.count && abs(contacts[next + 1] - index) <= abs(contacts[next] - index) {
+                    next += 1
+                }
+                let distance = abs(contacts[next] - index)
+                guard distance < 2 * radius else { continue }
+                let frame = frames[index]
+                // Shorten the window for a flick before the visibility limit
+                // has to make a large correction. Use the peak displacement
+                // across the approach so the blend survives the sudden stop.
+                var peak = 0.0
+                for j in max(1, index - radius)...min(frames.count - 1, index + radius) {
+                    peak = max(peak, abs(frames[j].pointer - frames[j - 1].pointer) / frames[j].half)
+                }
+                func average(_ weights: [Double], lead: Int) -> Double {
+                    var center = 0.0
+                    for (tap, weight) in weights.enumerated() {
+                        let source = (index + tap - weights.count / 2 + lead).clamped(to: 0...(frames.count - 1))
+                        center += frames[source].center * weight
+                    }
+                    return center
+                }
+                var center = average(Self.normal, lead: 2)
+                if peak > 0.30 {
+                    let weight = TimelineMath.smootherStep((peak - 0.30) / 0.70)
+                    center += (average(Self.fast, lead: 1) - center) * weight
+                }
+                // Don't let lookahead lose either end of a very fast movement.
+                // Respect a deliberately weaker follow or an isolated jump.
+                let margin = max(frame.half * 0.96, abs(frame.pointer - frame.center))
+                center = center.clamped(to: (frame.pointer - margin)...(frame.pointer + margin))
+                let boundary = min(index, frames.count - 1 - index)
+                let blend = TimelineMath.smootherStep(min(2 - Double(distance) / Double(radius), 2 * Double(boundary) / Double(radius)))
+                let position = frame.center + (center - frame.center) * blend
+                result[first + index][keyPath: axis] = position.clamped(to: frame.half...(1 - frame.half)) - frame.base
+            }
         }
     }
 
@@ -495,6 +604,7 @@ public enum CursorFollow {
         // edges; stronger settings start panning closer to the centre.
         let travel = min(1, strength / ProjectSettings.defaultZoomFollowsCursor)
         var x = FramingAxis(), y = FramingAxis()
+        var horizontal = EdgePan(), vertical = EdgePan()
         var previous = ZoomState()
         var startPointer: CGPoint?
         var movedDuringTransition = false
@@ -525,6 +635,8 @@ public enum CursorFollow {
             while nextCut < cuts.count, cuts[nextCut] <= time { nextCut += 1 }
             let available = cursorIsAvailable?(time) ?? true
             if crossedCut || !available || zoom.scale <= 1.001 {
+                horizontal.finish(into: &result, axis: \.dx)
+                vertical.finish(into: &result, axis: \.dy)
                 x = FramingAxis(); y = FramingAxis(); startPointer = nil; movedDuringTransition = false; followSince = nil
             }
             if available && zoom.scale > 1.001 && !crossedCut {
@@ -558,11 +670,22 @@ public enum CursorFollow {
                 }
                 if transitioning && !followTransition {
                     followSince = nil
-                    let release = zoom.scale < previous.scale
-                        ? (zoom.scale - 1) / (previous.scale - 1)
-                        : exp(-dt / 0.15)
-                    x.hold(at: (x.position * release).clamped(to: xBounds))
-                    y.hold(at: (y.position * release).clamped(to: yBounds))
+                    if automatic && zoom.scale < previous.scale && zoom.progress < previous.progress {
+                        // Return the combined framing in proportion to the remaining
+                        // pan room. Fading the offset separately can push a stationary
+                        // pointer off-screen halfway through the zoom-out.
+                        let room = (1 - 1 / zoom.scale) / (1 - 1 / previous.scale)
+                        let cx = 0.5 + (previous.centerX + x.position - 0.5) * room
+                        let cy = 0.5 + (previous.centerY + y.position - 0.5) * room
+                        x.hold(at: (cx - zoom.centerX).clamped(to: xBounds))
+                        y.hold(at: (cy - zoom.centerY).clamped(to: yBounds))
+                    } else {
+                        let release = zoom.scale < previous.scale
+                            ? (zoom.scale - 1) / (previous.scale - 1)
+                            : exp(-dt / 0.15)
+                        x.hold(at: (x.position * release).clamped(to: xBounds))
+                        y.hold(at: (y.position * release).clamped(to: yBounds))
+                    }
                 } else if let pointer {
                     if followSince == nil { followSince = time }
                     let engage = TimelineMath.smootherStep((time - (followSince ?? time)) / 0.10)
@@ -579,10 +702,19 @@ public enum CursorFollow {
                     y.hold(at: y.position.clamped(to: yBounds))
                     followSince = nil
                 }
+                if let pointer {
+                    horizontal.append(x, base: zoom.centerX, half: half, pointer: pointer.x)
+                    vertical.append(y, base: zoom.centerY, half: half, pointer: pointer.y)
+                } else {
+                    horizontal.finish(into: &result, axis: \.dx)
+                    vertical.finish(into: &result, axis: \.dy)
+                }
             }
             result.append(Sample(time: time, dx: x.position, dy: y.position))
             previous = zoom
         }
+        horizontal.finish(into: &result, axis: \.dx)
+        vertical.finish(into: &result, axis: \.dy)
         return result
     }
 

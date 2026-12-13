@@ -453,6 +453,35 @@ func zoomMotionFailures() -> [String] {
     let tailTiming = ZoomTiming.resolve(edgeZooms[1], settings: defaults)
     expect(tailTiming.hold > 0 && tailTiming.easeIn > 0 && tailTiming.easeOut > 0 && tailTiming.end <= 10,
            "a final click fits a readable three-phase zoom within the remaining footage")
+    let tailClick = ClickEvent(time: 9.98, x: 0.2, y: 0.5, button: .left)
+    let tail = TimelineMath.generateZoomSegments(from: [tailClick], duration: 10, settings: defaults)
+    let shortFrames = (0...12).map {
+        TimelineMath.zoomState(at: 9.8 + Double($0) / 60, segments: tail, settings: defaults)
+    }
+    expect(tail.first?.scale == defaults.zoomScale && tail.first?.automaticSource?.clickIDs == [tailClick.id]
+           && shortFrames.allSatisfy { $0.scale < 1.02 && abs($0.centerX - 0.5) < 0.01 },
+           "a click in the final few frames stays editable without a full magnification flash")
+    let shortManual = ZoomTiming.applying(.move(9.88), to: tail[0], projectDuration: 10, settings: defaults)
+    expect(TimelineMath.zoomState(at: 9.94, segments: [shortManual], settings: defaults).scale == defaults.zoomScale,
+           "an explicitly timed short manual zoom still plays at the chosen scale")
+    let lastGroup = TimelineMath.generateZoomSegments(
+        from: [.init(time: 7, x: 0.7, y: 0.5, button: .left), tailClick], duration: 10, settings: defaults)
+    expect(lastGroup.count == 1 && TimelineMath.zoomState(at: 8.5, segments: lastGroup, settings: defaults).scale == defaults.zoomScale,
+           "a late pivot cannot weaken the full zoom of a longer click group")
+    let trace = InteractionTrace(sessionID: UUID(), source: .execution, events: [
+        .init(sequence: 0, time: 1, kind: .click, x: 0.3, y: 0.5),
+        .init(sequence: 1, time: 2, kind: .discontinuity),
+        .init(sequence: 2, time: 2.1, kind: .move, x: 0.9, y: 0.5)
+    ])
+    var navigation = RecordingProject(title: "Navigation", sourceVideoPath: "synthetic.mp4", duration: 9,
+        sourceWidth: 960, sourceHeight: 540, interactionTrace: trace, editCutTimes: [4], settings: defaults)
+    TimelineMath.regenerateAutomaticZoomSegments(in: &navigation)
+    expect(TimelineMath.zoomTimingLimit(for: navigation.zoomSegments[0], in: navigation) == 2,
+           "a trace boundary before an edit cut limits the inspector's speed edit")
+    TimelineMath.setAutomaticZoomTiming(in: &navigation, hold: 2)
+    expect(navigation.zoomSegments[0].end <= 2
+           && TimelineMath.zoomState(at: 2.5, segments: navigation.zoomSegments, settings: navigation.settings).scale == 1,
+           "changing automatic hold cannot carry the previous page's focus through a navigation")
 
     var legacySettings = ProjectSettings()
     legacySettings.zoomEaseIn = 0.42

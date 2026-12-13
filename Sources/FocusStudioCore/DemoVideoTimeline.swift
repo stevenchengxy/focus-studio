@@ -526,7 +526,6 @@ public struct DemoVideoTimeline: Sendable {
         result.videoClips = next.clips
         result.videoTransitions = next.transitions
         result.videoSourceDuration = sourceDuration
-        result.duration = next.duration
         return result
     }
 }
@@ -545,6 +544,20 @@ private struct TimeSpan {
 
 private func remapMetadata(_ original: RecordingProject, through spans: [TimeSpan], to timeline: DemoVideoTimeline) -> RecordingProject {
     var result = original
+    result.duration = timeline.duration
+    // A split adds clip handles without removing any picture. Preserve the
+    // cursor trajectory and narration through contiguous source/output time.
+    var continuousSpans: [TimeSpan] = []
+    var joins: [Double] = []
+    for span in spans {
+        if let previous = continuousSpans.last,
+           abs(previous.oldEnd - span.oldStart) < 0.000_001,
+           abs(previous.newEnd - span.newStart) < 0.000_001 {
+            joins.append(span.oldStart)
+            continuousSpans[continuousSpans.count - 1] = TimeSpan(oldStart: previous.oldStart,
+                oldEnd: span.oldEnd, newStart: previous.newStart)
+        } else { continuousSpans.append(span) }
+    }
     func mapPoint(_ time: Double) -> Double? {
         for (index, span) in spans.enumerated() where span.maps(time, final: index == spans.count - 1) {
             return span.translated(time)
@@ -565,7 +578,7 @@ private func remapMetadata(_ original: RecordingProject, through spans: [TimeSpa
         mapPoints($0, time: { $0.time }) { .init(time: $1, x: $0.x, y: $0.y) }
     }
     let sortedSamples = original.cursorSamples.filter { $0.time.isFinite }.sorted { $0.time < $1.time }
-    result.cursorSamples = spans.flatMap { span -> [CursorSample] in
+    result.cursorSamples = continuousSpans.flatMap { span -> [CursorSample] in
         var values: [CursorSample] = []
         if var first = sortedSamples.last(where: { $0.time <= span.oldStart }) {
             first.time = span.newStart
@@ -598,21 +611,18 @@ private func remapMetadata(_ original: RecordingProject, through spans: [TimeSpa
         let resolved = trace.resolved(duration: original.duration)
         var events: [InteractionEvent] = []
         var generation = 0
-        for (index, span) in spans.enumerated() {
-            let discontinuous = index == 0 || abs(spans[index - 1].oldEnd - span.oldStart) > 0.000_001
-            if discontinuous {
-                generation += 1
-                events.append(.init(sequence: events.count, time: span.newStart, kind: .discontinuity,
+        for (index, span) in continuousSpans.enumerated() {
+            generation += 1
+            events.append(.init(sequence: events.count, time: span.newStart, kind: .discontinuity,
+                                geometryGeneration: generation))
+            if resolved.cursorIsAvailable(at: span.oldStart),
+               let pose = resolved.cursorSamples.last(where: { $0.time <= span.oldStart }) {
+                events.append(.init(sequence: events.count, time: span.newStart, kind: .move,
+                                    x: pose.x, y: pose.y, cursorKind: pose.cursorKind,
                                     geometryGeneration: generation))
-                if resolved.cursorIsAvailable(at: span.oldStart),
-                   let pose = resolved.cursorSamples.last(where: { $0.time <= span.oldStart }) {
-                    events.append(.init(sequence: events.count, time: span.newStart, kind: .move,
-                                        x: pose.x, y: pose.y, cursorKind: pose.cursorKind,
-                                        geometryGeneration: generation))
-                }
             }
             var previousGeometry: Int?
-            for event in sorted where span.maps(event.time, final: index == spans.count - 1) {
+            for event in sorted where span.maps(event.time, final: index == continuousSpans.count - 1) {
                 if let previousGeometry, previousGeometry != event.geometryGeneration { generation += 1 }
                 previousGeometry = event.geometryGeneration
                 var copy = event
@@ -631,8 +641,13 @@ private func remapMetadata(_ original: RecordingProject, through spans: [TimeSpa
             cursorDisplayMode: trace.cursorDisplayMode, events: events, typingActivity: typing)
         if trace.source == .execution { result.typingActivity = typing ?? [] }
     }
+    // Resolving an execution trace sorts every pointer sample. Do that once
+    // for the edited clock, never for each click in each split piece.
+    let hasClickIDs = original.zoomSegments.contains { $0.automaticSource?.clickIDs?.isEmpty == false }
+    let clicksByID = Dictionary(grouping: hasClickIDs ? result.resolvedClickEvents : [], by: \.id)
     result.zoomSegments = original.zoomSegments.flatMap { zoom -> [ZoomSegment] in
         var pieces: [ZoomSegment] = []
+        let split = joins.contains { zoom.start < $0 && $0 < zoom.end }
         for span in spans {
             let lower = max(zoom.start, span.oldStart), upper = min(zoom.end, span.oldEnd)
             guard upper - lower >= 0.001 else { continue }
@@ -645,9 +660,7 @@ private func remapMetadata(_ original: RecordingProject, through spans: [TimeSpa
                     targetY: zoom.targetY, originalEnd: zoom.end) : nil) {
                 let clickIDs = source.clickIDs.map { ids in
                     ids.filter { id in
-                        result.resolvedClickEvents.contains { click in
-                            click.id == id && click.time >= copy.start && click.time < copy.end
-                        }
+                        clicksByID[id]?.contains { $0.time >= copy.start && $0.time < copy.end } == true
                     }
                 }
                 let typing = source.typingActivity.map { activity in
@@ -664,25 +677,14 @@ private func remapMetadata(_ original: RecordingProject, through spans: [TimeSpa
                     originalEnd: source.originalEnd.flatMap { span.maps($0) ? span.translated($0) : nil } ?? copy.end)
             }
             copy.remapFocusPoints(from: zoom, sourceStart: lower, sourceEnd: upper)
-            copy.freezeCamera(from: zoom, settings: original.settings)
+            copy.freezeCamera(from: zoom, sourceStart: lower, settings: original.settings, split: split)
             pieces.append(copy)
         }
         return pieces
     }.sorted { $0.start < $1.start }
     if var audio = result.settings.productDemoAudio, let voices = audio.voiceovers {
-        // A split adds handles but removes no picture: do not introduce a
-        // narration split or a de-click dip at a continuous video boundary.
-        var voiceSpans: [TimeSpan] = []
-        for span in spans {
-            if let previous = voiceSpans.last,
-               abs(previous.oldEnd - span.oldStart) < 0.000_001,
-               abs(previous.newEnd - span.newStart) < 0.000_001 {
-                voiceSpans[voiceSpans.count - 1] = TimeSpan(oldStart: previous.oldStart,
-                    oldEnd: span.oldEnd, newStart: previous.newStart)
-            } else { voiceSpans.append(span) }
-        }
         audio.voiceovers = voices.flatMap { voice in
-            voiceSpans.enumerated().compactMap { index, span in
+            continuousSpans.enumerated().compactMap { index, span in
                 voice.excerpt(keeping: .init(start: span.oldStart, end: span.oldEnd),
                               movedTo: span.newStart, newID: index > 0)
             }
