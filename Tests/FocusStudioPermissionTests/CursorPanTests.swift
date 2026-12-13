@@ -110,10 +110,10 @@ func cursorPanFailures() -> [String] {
         for i in 0...720 {
             let time = Double(i) / 120
             let base = TimelineMath.zoomState(at: time, segments: cues, settings: settings)
-            let offset = CursorFollow.offset(at: time, samples: follow)
-            let center = base.centerX + offset.dx
+            let framed = CursorFollow.framedZoom(base, at: time, samples: follow)
+            let center = framed.centerX
             let x = TimelineMath.cursorPosition(at: time, samples: cursor)!.x
-            if abs(x - center) * base.scale > 0.5 {
+            if abs(x - center) * framed.scale > 0.5 {
                 failures.append("cursor pan: \(scale)× pointer left the viewport at \(time)s")
                 break
             }
@@ -170,5 +170,108 @@ func cursorPanFailures() -> [String] {
     expect(speeds.allSatisfy { $0 >= -1e-6 }, "a straight swipe must not rewind the camera")
     expect(zip(speeds, speeds.dropFirst()).allSatisfy { abs($1 - $0) < 12 },
            "edge correction should ease into the pan without a velocity spike at 60 fps")
+
+    // An entire 3× viewport crossed in a fraction of a second. Turn on
+    // odd 120 Hz ticks to exercise clicks between camera observations.
+    var tight = ProjectSettings()
+    tight.zoomScale = 3
+    for leg in [8, 16, 24] {
+        for span in [0.28, 0.34, 0.47, 0.70] {
+            let start = 181, end = start + 4 * leg
+            let input = (0...600).map { i -> CursorSample in
+                let u = Double((i - start).clamped(to: 0...(end - start))) / Double(leg)
+                let delta = span * (0.5 - abs(u.truncatingRemainder(dividingBy: 2) - 1))
+                return .init(time: Double(i) / 120, x: 0.5 + delta, y: 0.5 - 0.8 * delta)
+            }
+            let taps = ([12] + Array(stride(from: start, through: end, by: leg))).map { i in
+                ClickEvent(time: input[i].time, x: input[i].x, y: input[i].y, button: .left)
+            }
+            for manual in [false, true] {
+                let cues = manual
+                    ? [ZoomSegment(start: 0, end: 5, targetX: input[0].x, targetY: input[0].y, scale: 3, kind: .manual)]
+                    : TimelineMath.generateZoomSegments(from: taps, duration: 5, settings: tight)
+                let path = CursorMotion.smoothedPath(samples: input, clicks: manual ? [] : taps, sigma: 0.085)
+                let follow = CursorFollow.offsets(duration: 5, segments: cues, settings: tight, cursor: path,
+                                                  strength: tight.resolvedZoomFollowsCursor)
+                func frame(_ t: Double) -> ZoomState {
+                    let base = TimelineMath.zoomState(at: t, segments: cues, settings: tight)
+                    return CursorFollow.framedZoom(base, at: t, samples: follow)
+                }
+                var travel = 0.0, worst = 0.0, lensChange = 0.0
+                var previous = frame(input[start].time)
+                for i in start...end {
+                    let time = input[i].time
+                    let point = TimelineMath.cursorPosition(at: time, samples: path)!
+                    let zoom = frame(time)
+                    let mapped = ZoomFrameTransform(state: zoom, width: 1920, height: 1080).mappedPoint(x: point.x, y: point.y)
+                    worst = max(worst, abs(mapped.x - 0.5), abs(mapped.y - 0.5))
+                    travel += hypot(zoom.centerX - previous.centerX, zoom.centerY - previous.centerY) * zoom.scale
+                    lensChange += abs(zoom.scale - previous.scale)
+                    previous = zoom
+                }
+                let label = "3× reversal, leg \(leg), span \(span), manual \(manual)"
+                expect(worst <= 0.5, "\(label) lost a hotspot (\(worst))")
+                if manual {
+                    expect(lensChange == 0 && previous.scale == 3, "\(label) changed fixed magnification")
+                } else if span >= 0.47 && leg <= 16 {
+                    expect(travel < 0.05 && lensChange < 0.01, "\(label) chased the pointer or pumped the lens")
+                    expect(frame(input[end].time + 0.9).scale == 3, "\(label) did not return to 3×")
+                }
+            }
+        }
+    }
+    // A cut in the middle of a burst must leave two independent shots.
+    // A weak/off follow setting deliberately retains the authored composition.
+    let cue = ZoomSegment(start: 0, end: 5, targetX: 0.2, targetY: 0.5, scale: 3)
+    let flashes = (0...600).map { i -> CursorSample in
+        let leg = Double((i - 181).clamped(to: 0...64)) / 16
+        let position = 1 - abs(leg.truncatingRemainder(dividingBy: 2) - 1)
+        return .init(time: Double(i) / 120, x: 0.2 + 0.6 * position, y: 0.5)
+    }
+    // Two fast groups separated by enough time to almost close and reopen,
+    // but too little time to read the close-up. Hold one shot across the gap.
+    let paired = flashes.map { point -> CursorSample in
+        let index = Int((point.time * 120).rounded())
+        return .init(time: point.time, x: index >= 320 ? flashes[index - 200].x : point.x, y: point.y)
+    }
+    let common = CursorFollow.offsets(duration: 5, segments: [cue], settings: tight, cursor: paired,
+                                      strength: tight.resolvedZoomFollowsCursor)
+    expect((200...420).allSatisfy { tick in
+        let t = Double(tick) / 120
+        let base = TimelineMath.zoomState(at: t, segments: [cue], settings: tight)
+        return CursorFollow.framedZoom(base, at: t, samples: common).scale < 1.6
+    }, "adjacent rapid moves should not cause a brief zoom pulse")
+
+    let cut = 2.037
+    let isolated = CursorFollow.offsets(duration: 5, segments: [cue], settings: tight, cursor: flashes,
+                                        strength: tight.resolvedZoomFollowsCursor, discontinuities: [cut])
+    for t in [cut.nextDown, cut, cut + 0.01] {
+        let base = TimelineMath.zoomState(at: t, segments: [cue], settings: tight)
+        expect(CursorFollow.framedZoom(base, at: t, samples: isolated).scale == 3, "burst widening leaked across a cut")
+    }
+    for strength in [0.0, 0.2] {
+        let follow = CursorFollow.offsets(duration: 5, segments: [cue], settings: tight, cursor: flashes, strength: strength)
+        let base = TimelineMath.zoomState(at: 1.75, segments: [cue], settings: tight)
+        expect(CursorFollow.framedZoom(base, at: 1.75, samples: follow).scale == 3, "weak follow changed magnification")
+    }
+    var fixed = cue
+    fixed.kind = .manual
+    var raw = tight
+    raw.cursorAnimation = .none
+    let fixedTrack = CursorFollow.offsets(duration: 5, segments: [fixed], settings: raw, cursor: flashes,
+                                         strength: raw.resolvedZoomFollowsCursor)
+    expect(flashes[181...245].allSatisfy { point in
+        let base = TimelineMath.zoomState(at: point.time, segments: [fixed], settings: raw)
+        let frame = CursorFollow.framedZoom(base, at: point.time, samples: fixedTrack)
+        return frame.scale == 3 && abs(point.x - frame.centerX) * frame.scale <= 0.5
+    }, "a fixed 3× shot with raw input lost a turn between ticks")
+
+    for x in [0.02, 0.98] {
+        let edge = ZoomSegment(start: 0, end: 5, targetX: x, targetY: 1 - x, scale: 3)
+        expect((0...120).allSatisfy { tick in
+            let zoom = TimelineMath.zoomState(at: Double(tick) / 120, segments: [edge], settings: tight)
+            return max(abs(x - zoom.centerX), abs(1 - x - zoom.centerY)) * zoom.scale <= 0.5
+        }, "an automatic entrance must keep the corner target visible")
+    }
     return failures
 }

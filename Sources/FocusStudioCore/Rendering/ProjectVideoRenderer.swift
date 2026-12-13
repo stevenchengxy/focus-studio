@@ -1626,14 +1626,7 @@ private final class ProjectFrameRenderer: @unchecked Sendable {
     }
 
     private func zoomState(at seconds: Double) -> ZoomState {
-        var zoom = recordingCamera.evaluate(at: seconds).state
-        guard !followOffsets.isEmpty, zoom.scale > 1 else { return zoom }
-        // Interpolated follow samples must still fit the current frame during a zoom.
-        let offset = CursorFollow.offset(at: seconds, samples: followOffsets)
-        let halfVisible = 0.5 / zoom.scale
-        zoom.centerX = (zoom.centerX + offset.dx).clamped(to: halfVisible...(1 - halfVisible))
-        zoom.centerY = (zoom.centerY + offset.dy).clamped(to: halfVisible...(1 - halfVisible))
-        return zoom
+        CursorFollow.framedZoom(recordingCamera.evaluate(at: seconds).state, at: seconds, samples: followOffsets)
     }
 
     private func insertionIndex(atOrBefore value: Double, times: [Double]) -> Int {

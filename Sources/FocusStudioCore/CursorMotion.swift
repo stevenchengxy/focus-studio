@@ -504,6 +504,7 @@ public enum CursorFollow {
         public var time: Double
         public var dx: Double
         public var dy: Double
+        var extraHalf = 0.0
         public init(time: Double, dx: Double, dy: Double) {
             self.time = time
             self.dx = dx
@@ -652,9 +653,13 @@ public enum CursorFollow {
     // an authored pan and its follow offset do not compete during handoff.
     private struct EdgePan {
         private static let radius = Int(CursorFollow.sampleRate * 0.20)
-        private static let weights = (-radius...radius).map { tick in
-            (1 + cos(.pi * Double(tick) / Double(radius))) / (2 * Double(radius))
+        private static func kernel(_ radius: Int) -> [Double] {
+            (-radius...radius).map { tick in
+                (1 + cos(.pi * Double(tick) / Double(radius))) / (2 * Double(radius))
+            }
         }
+        private static let weights = kernel(radius)
+        private static let tightWeights = kernel(radius * 2)
 
         private struct Frame {
             let center: Double
@@ -664,15 +669,25 @@ public enum CursorFollow {
             let speed: Double
             var position: Double
             var range: ClosedRange<Double>
+            var curvature = 0.0
         }
         private var frames: [Frame] = []
         private var contacts: [Int] = []
 
-        mutating func append(_ axis: FramingAxis, base: Double, half: Double, pointer: Double, speed: Double) {
+        mutating func append(_ axis: FramingAxis, base: Double, half: Double, pointer: Double, speed: Double, midpoint: Double?) {
+            // A fixed lens cannot widen. Reserve the deviation of the real
+            // midpoint from the line between camera ticks on both sides of
+            // that interval, before relaxing velocity around the constraint.
+            var curvature = 0.0
+            if let midpoint, let last = frames.last, last.half == half,
+               max(abs(midpoint - last.pointer), abs(midpoint - pointer)) < half {
+                curvature = abs(midpoint - (last.pointer + pointer) / 2)
+                frames[frames.count - 1].curvature = max(last.curvature, curvature)
+            }
             if axis.reachedEdge { contacts.append(frames.count) }
             let center = base + axis.position
             frames.append(Frame(center: center, base: base, half: half, pointer: pointer, speed: speed,
-                                position: center, range: center...center))
+                                position: center, range: center...center, curvature: curvature))
         }
 
         mutating func finish(into result: inout [Sample], axis: WritableKeyPath<Sample, Double>, travel: Double) {
@@ -687,6 +702,8 @@ public enum CursorFollow {
             var next = 0
             var repairs: [ClosedRange<Int>] = []
             let radius = Self.radius
+            var throughContact = -1
+            var room = 0.0
             for index in frames.indices {
                 while next + 1 < contacts.count && abs(contacts[next + 1] - index) <= abs(contacts[next] - index) {
                     next += 1
@@ -694,17 +711,42 @@ public enum CursorFollow {
                 let distance = abs(contacts[next] - index)
                 guard distance < 2 * radius else { continue }
                 let frame = frames[index]
-                var center = 0.0
-                for (tap, weight) in Self.weights.enumerated() {
-                    let source = (index + tap - radius + 2).clamped(to: 0...(frames.count - 1))
-                    center += frames[source].center * weight
+                func filtered(_ weights: [Double]) -> Double {
+                    var center = 0.0
+                    for (tap, weight) in weights.enumerated() {
+                        let source = (index + tap - weights.count / 2 + 2).clamped(to: 0...(frames.count - 1))
+                        center += frames[source].center * weight
+                    }
+                    return center
+                }
+                // Tight shots amplify each pixel of pan. Use a longer window
+                // at high zoom while retaining the same visibility constraints.
+                let tight = TimelineMath.smootherStep(0.5 / frame.half - 2)
+                var center = filtered(Self.weights)
+                if tight > 0 {
+                    // Measure room once per connected run of edge corrections.
+                    // Switching kernels mid-stroke would itself jolt the lens.
+                    if next > throughContact {
+                        throughContact = next
+                        while throughContact + 1 < contacts.count,
+                              contacts[throughContact + 1] - contacts[throughContact] < 4 * radius {
+                            throughContact += 1
+                        }
+                        var low = frame.pointer, high = frame.pointer
+                        for i in max(0, contacts[next] - radius)...min(frames.count - 1, contacts[throughContact] + radius) {
+                            low = min(low, frames[i].pointer)
+                            high = max(high, frames[i].pointer)
+                        }
+                        room = TimelineMath.smootherStep((1.5 - (high - low) / (2 * frame.half)) / 0.8)
+                    }
+                    if room > 0 { center += (filtered(Self.tightWeights) - center) * (0.5 * tight * room) }
                 }
                 let boundary = min(index, frames.count - 1 - index)
                 let blend = TimelineMath.smootherStep(min(2 - Double(distance) / Double(radius), 2 * Double(boundary) / Double(radius)))
                 let desired = frame.center + (center - frame.center) * blend
                 // Only confirmed, uninterrupted pans may override an existing
                 // composition. Keep deliberate weak follow and cut edges intact.
-                let margin = travel == 1 && blend == 1 ? frame.half * 0.94
+                let margin = travel == 1 && blend == 1 ? max(0, frame.half * 0.94 - frame.curvature)
                     : max(frame.half * 0.96, abs(frame.pointer - frame.center))
                 let bounds = frame.half...(1 - frame.half)
                 let lower = (frame.pointer - margin).clamped(to: bounds)
@@ -888,6 +930,7 @@ public enum CursorFollow {
         let travel = min(1, strength / ProjectSettings.defaultZoomFollowsCursor)
         var x = FramingAxis(), y = FramingAxis()
         var horizontal = EdgePan(), vertical = EdgePan()
+        var bursts = BurstFraming()
         var previous = ZoomState()
         var startPointer: CGPoint?
         var movedDuringTransition = false
@@ -996,8 +1039,18 @@ public enum CursorFollow {
                     followSince = nil
                 }
                 if let pointer {
-                    horizontal.append(x, base: zoom.centerX, half: half, pointer: pointer.x, speed: followSpeed)
-                    vertical.append(y, base: zoom.centerY, half: half, pointer: pointer.y, speed: followSpeed)
+                    if travel == 1, zoom.scale > 1.05, !active.isEmpty,
+                       active.allSatisfy({ $0.automaticEntrance != nil && $0.motionPreset == .classic }) {
+                        bursts.append(index: result.count, pointer: pointer, zoom: zoom, speed: followSpeed)
+                    }
+                    var midpoint: CGPoint?
+                    if travel == 1, !automatic, !transitioning, zoom.scale >= 2, dt > 0,
+                       let middle = TimelineMath.cursorPosition(at: min(time, (time - dt / 2).nextUp), samples: cursor,
+                                                                interpolate: settings.cursorAnimation != .none) {
+                        midpoint = sourceCrop.croppedPoint(x: middle.x, y: middle.y)
+                    }
+                    horizontal.append(x, base: zoom.centerX, half: half, pointer: pointer.x, speed: followSpeed, midpoint: midpoint.map { Double($0.x) })
+                    vertical.append(y, base: zoom.centerY, half: half, pointer: pointer.y, speed: followSpeed, midpoint: midpoint.map { Double($0.y) })
                 } else {
                     horizontal.finish(into: &result, axis: \.dx, travel: travel)
                     vertical.finish(into: &result, axis: \.dy, travel: travel)
@@ -1008,14 +1061,32 @@ public enum CursorFollow {
         }
         horizontal.finish(into: &result, axis: \.dx, travel: travel)
         vertical.finish(into: &result, axis: \.dy, travel: travel)
+        bursts.apply(to: &result, cursor: cursor, crop: sourceCrop)
         return result
     }
 
     /// Linear interpolation of the precomputed offsets at `time`.
     public static func offset(at time: Double, samples: [Sample]) -> (dx: Double, dy: Double) {
-        guard let first = samples.first else { return (0, 0) }
-        if time <= first.time { return (first.dx, first.dy) }
-        guard let last = samples.last, time < last.time else { return (samples.last?.dx ?? 0, samples.last?.dy ?? 0) }
+        let frame = interpolated(at: time, samples: samples)
+        return (frame.dx, frame.dy)
+    }
+
+    /// Resolve the final framing for both export and interactive seeking.
+    public static func framedZoom(_ base: ZoomState, at time: Double, samples: [Sample]) -> ZoomState {
+        guard base.scale > 1, !samples.isEmpty else { return base }
+        let frame = interpolated(at: time, samples: samples)
+        let half = min(0.5, 0.5 / base.scale + frame.extraHalf)
+        var zoom = base
+        if frame.extraHalf > 0 { zoom.scale = 0.5 / half }
+        zoom.centerX = (base.centerX + frame.dx).clamped(to: half...(1 - half))
+        zoom.centerY = (base.centerY + frame.dy).clamped(to: half...(1 - half))
+        return zoom
+    }
+
+    private static func interpolated(at time: Double, samples: [Sample]) -> Sample {
+        guard let first = samples.first else { return Sample(time: time, dx: 0, dy: 0) }
+        if time <= first.time { return first }
+        guard let last = samples.last, time < last.time else { return samples.last ?? first }
         var low = 0
         var high = samples.count - 1
         while low + 1 < high {
@@ -1025,6 +1096,8 @@ public enum CursorFollow {
         let lhs = samples[low]
         let rhs = samples[high]
         let fraction = ((time - lhs.time) / max(1e-9, rhs.time - lhs.time)).clamped(to: 0...1)
-        return (lhs.dx + (rhs.dx - lhs.dx) * fraction, lhs.dy + (rhs.dy - lhs.dy) * fraction)
+        var frame = Sample(time: time, dx: lhs.dx + (rhs.dx - lhs.dx) * fraction, dy: lhs.dy + (rhs.dy - lhs.dy) * fraction)
+        frame.extraHalf = lhs.extraHalf + (rhs.extraHalf - lhs.extraHalf) * fraction
+        return frame
     }
 }

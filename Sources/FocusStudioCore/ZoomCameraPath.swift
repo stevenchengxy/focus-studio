@@ -163,8 +163,18 @@ struct ZoomCameraPath {
             let focus = layer.focus * section.strength
             scale += (layer.scale - scale) * amount
             progress += (1 - progress) * amount
-            x += (layer.x - x) * focus
-            y += (layer.y - y) * focus
+            // At 3×, halfway through the zoom the lens is already 2×.
+            // A linear centre tween would crop a target near a source edge.
+            // Match the available pan room on edge-bound automatic shots.
+            func axisFocus(_ target: Double) -> Double {
+                guard previous == nil, section.cue.automaticEntrance != nil,
+                      section.cue.motionPreset == .classic, layer.scale >= 2, focus == amount else { return focus }
+                let room = 0.5 - 0.5 / layer.scale
+                let edge = TimelineMath.smootherStep((abs(target - 0.5) / room - 0.75) / 0.25)
+                return focus + (focus * layer.scale / scale - focus) * edge
+            }
+            x += (layer.x - x) * axisFocus(layer.x)
+            y += (layer.y - y) * axisFocus(layer.y)
             motion += (layer.motion - motion) * amount
             if focus > 0 {
                 panTarget = layer.panTarget
