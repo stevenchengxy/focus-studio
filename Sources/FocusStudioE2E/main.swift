@@ -1,4 +1,5 @@
 @preconcurrency import AVFoundation
+import AppKit
 import AudioToolbox
 import CoreGraphics
 import CoreMedia
@@ -11,7 +12,24 @@ import ImageIO
 
 @main
 enum FocusStudioE2E {
-    static func main() async {
+    @MainActor static func main() {
+        Task { @MainActor in
+            await run()
+            exit(EXIT_SUCCESS)
+        }
+        if CommandLine.arguments.contains("--record-window-id") {
+            // NSEvent monitors can register successfully without delivering any
+            // events unless AppKit owns the main loop during window capture.
+            let app = NSApplication.shared
+            app.setActivationPolicy(.accessory)
+            app.run()
+        } else {
+            CFRunLoopRun()
+        }
+        exit(EXIT_FAILURE)
+    }
+
+    @MainActor private static func run() async {
         do {
             let outputDirectory = try outputDirectory(from: CommandLine.arguments)
             try FileManager.default.createDirectory(
