@@ -7,7 +7,14 @@ public struct RecordingPauseClock: Sendable, Equatable {
     public private(set) var activeStartUptime: TimeInterval?
     public private(set) var completedDuration: TimeInterval = 0
     private var lastSegmentDuration: TimeInterval = 0
+    private var lastSegmentStart: TimeInterval = 0
+    private var resumeTimes: [TimeInterval] = []
     private var lastPauseUptime: TimeInterval?
+
+    /// Only interior joins between completed, nonempty media intervals.
+    public var editCutTimes: [TimeInterval] {
+        resumeTimes.filter { $0 < completedDuration }
+    }
 
     public init() {}
 
@@ -16,6 +23,9 @@ public struct RecordingPauseClock: Sendable, Equatable {
         guard uptime.isFinite, uptime >= 0, activeStartUptime == nil,
               lastPauseUptime.map({ uptime >= $0 }) ?? true else { return false }
         if firstFrameUptime == nil { firstFrameUptime = uptime }
+        if completedDuration > 0, resumeTimes.last != completedDuration {
+            resumeTimes.append(completedDuration)
+        }
         activeStartUptime = uptime
         return true
     }
@@ -24,6 +34,7 @@ public struct RecordingPauseClock: Sendable, Equatable {
     @discardableResult
     public mutating func pause(at uptime: TimeInterval) -> TimeInterval? {
         guard uptime.isFinite, let start = activeStartUptime, uptime >= start else { return nil }
+        lastSegmentStart = completedDuration
         lastSegmentDuration = uptime - start
         completedDuration += lastSegmentDuration
         activeStartUptime = nil
@@ -36,13 +47,15 @@ public struct RecordingPauseClock: Sendable, Equatable {
     public mutating func reconcileLastSegment(duration: TimeInterval) {
         guard activeStartUptime == nil, duration.isFinite, duration >= 0, firstFrameUptime != nil else { return }
         let resolved = min(lastSegmentDuration, duration)
-        completedDuration += resolved - lastSegmentDuration
+        completedDuration = lastSegmentStart + resolved
         lastSegmentDuration = resolved
     }
 
     public func mediaTime(at uptime: TimeInterval) -> TimeInterval? {
         guard uptime.isFinite, let start = activeStartUptime, uptime >= start else { return nil }
-        return completedDuration + uptime - start
+        // Subtract large uptime values first so the resumed seed belongs
+        // exactly to the new shot, even on a Mac with weeks of uptime.
+        return completedDuration + (uptime - start)
     }
 
     public func elapsed(at uptime: TimeInterval) -> TimeInterval {

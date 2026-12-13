@@ -76,8 +76,42 @@ func eventTimestampFailures() -> [String] {
             monitor.injectNativeEventForTesting(nativeUptime: 250, receiptUptime: 500.2,
                                                 x: 70, y: 30, button: .left)
             expect(monitor.clickEvents.count == 3, "a long pause cannot revive stale events through an age cutoff")
+
+            // Real mouse rates can be just above the target cadence. Also
+            // exercise fractional system uptime and delayed batch delivery.
+            monitor.minimumSampleInterval = 1.0 / 120
+            for hz in [60, 120, 125, 240, 1000] {
+                let start = 12_345.6789 + Double(hz)
+                let count = monitor.cursorSamples.count
+                var nativeTimes: [Double] = []
+                for index in 0...(2 * hz) {
+                    let jitter = hz == 120 && !index.isMultiple(of: 2) ? -0.0004 : 0
+                    let time = start + Double(index) / Double(hz) + jitter
+                    nativeTimes.append(time - start)
+                    monitor.injectNativeEventForTesting(nativeUptime: time, receiptUptime: start + 2.5,
+                                                        x: 20 + Double(index) / Double(hz), y: 20)
+                }
+                let samples = monitor.cursorSamples.dropFirst(count)
+                expect(samples.count == 2 * min(hz, 120) + 1,
+                       "\(hz) Hz input should retain the available cadence, got \(samples.count) samples over 2s")
+                if let first = samples.first {
+                    expect(samples.allSatisfy { sample in
+                        let index = Int(((sample.x - first.x) * 100 * Double(hz)).rounded())
+                        return nativeTimes.indices.contains(index)
+                            && abs(sample.time - first.time - nativeTimes[index]) < 1e-9
+                    }, "the sampling clock cannot retime a retained \(hz) Hz observation")
+                }
+            }
+            let beforeBurst = monitor.cursorSamples.count
+            for native in [14_000.0, 14_000.008, 14_000.0081] {
+                monitor.injectNativeEventForTesting(nativeUptime: native, receiptUptime: 14_001, x: 30, y: 30)
+            }
+            expect(monitor.cursorSamples.count == beforeBurst + 2, "a gap cannot accumulate extra sampling slots")
+            monitor.minimumSampleInterval = 0
+            monitor.injectNativeEventForTesting(nativeUptime: 14_000.0082, receiptUptime: 14_001, x: 30, y: 30)
+            expect(monitor.cursorSamples.count == beforeBurst + 3, "unthrottled input resumes immediately")
             monitor.stop()
-            monitor.injectNativeEventForTesting(nativeUptime: 500.5, receiptUptime: 500.6,
+            monitor.injectNativeEventForTesting(nativeUptime: 14_002, receiptUptime: 14_003,
                                                 x: 70, y: 30, button: .left)
             expect(monitor.clickEvents.count == 3, "input delivered after stop cannot extend the trace")
         } catch {

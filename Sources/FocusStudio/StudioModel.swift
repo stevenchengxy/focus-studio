@@ -1307,6 +1307,7 @@ final class StudioModel: ObservableObject {
                 title: title,
                 cursorSamples: interactions?.cursorSamples ?? result.cursorSamples,
                 clickEvents: interactions?.clickEvents ?? result.clickEvents,
+                editCutTimes: trace == nil ? result.editCutTimes : [],
                 typingActivity: trace?.resolvedTypingActivity(duration: result.duration) ?? result.typingActivity,
                 eventDiagnostics: result.eventDiagnostics,
                 settings: settings

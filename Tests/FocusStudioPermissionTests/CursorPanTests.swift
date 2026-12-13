@@ -93,6 +93,29 @@ func cursorPanFailures() -> [String] {
         }
         return centers
     }
+    // At rest the pointer is fixed in the recording. Every pixel the lens
+    // still travels is a pixel of backwards cursor drift in the rendered shot.
+    for click in [false, true] {
+        let centers = sweep(from: 0.5, to: 0.75, duration: 0.65, scale: 1.75, click: click)
+        let arrival = 45 // 1.75s relative to the first frame at 1s
+        guard centers.count > arrival else { continue } // sweep already reported a visibility failure
+        expect(centers.prefix(7).allSatisfy { abs($0 - 1680) < 1e-6 },
+               "camera lead must not precede cursor movement")
+        expect(centers.last! - centers[arrival] < 210,
+               "complete most of the pan during the move, including a click on arrival")
+        expect(zip(centers, centers.dropFirst()).allSatisfy { $1 >= $0 - 1e-6 },
+               "the lens must not reverse while settling at a control")
+    }
+
+    let arrivals = [0.25, 0.75, 2.0].map { speed -> Double in
+        var cue = shot
+        cue.zoomFollowSpeed = speed
+        let result = track(path, cue: cue)
+        return CursorFollow.offset(at: 1.15, samples: result).dx
+    }
+    expect(arrivals[0] < arrivals[1] && arrivals[1] < arrivals[2],
+           "per-cue follow speeds stay distinct on a continuous stroke")
+
     _ = sweep(from: 0.28, to: 0.89, duration: 0.4, scale: 2.5, click: true)
     _ = sweep(from: 0.25, to: 0.98, duration: 0.8, scale: 2.5)
     _ = sweep(from: 0.75, to: 0.02, duration: 0.8, scale: 2.5)
