@@ -253,6 +253,33 @@ func zoomMotionFailures() -> [String] {
            "the handoff pan must move monotonically toward the newer click")
     expect(abs(crossSamples.last!.centerX - 0.6) < 1e-6, "the newer click owns the settled focus")
 
+    // The third click is closer than the second but still ahead of the
+    // moving camera. Carry velocity into the new pan without sliding past
+    // the closer target, stopping abruptly, or starting up again.
+    for (style, target) in [(ScreenAnimationStyle.cinematic, 0.53), (.smooth, 0.52), (.gentle, 0.52)] {
+        var pacing = ProjectSettings()
+        pacing.screenAnimation = style
+        for horizontal in [true, false] {
+            let clicks = [(1.0, 0.3), (2.6, 0.7), (3.2, target)].map { time, position in
+                ClickEvent(time: time, x: horizontal ? position : 0.5,
+                           y: horizontal ? 0.5 : 1 - position, button: .left)
+            }
+            let shot = TimelineMath.generateZoomSegments(from: clicks, duration: 10, settings: pacing)
+            let takeover = clicks[2].time - pacing.zoomLeadIn
+            let positions = (-1...300).map { tick -> Double in
+                let state = TimelineMath.zoomState(at: takeover + Double(tick) / 240, segments: shot, settings: pacing)
+                return horizontal ? state.centerX : 1 - state.centerY
+            }
+            let steps = zip(positions, positions.dropFirst()).map { $1 - $0 }
+            expect(steps[0] > 0 && abs(steps[1] - steps[0]) < steps[0] * 0.02,
+                   "a closer click must inherit the moving camera's velocity")
+            expect(steps.allSatisfy { $0 >= -1e-10 } && abs(positions.last! - target) < 1e-9,
+                   "a closer click ahead of the camera must not cause a reverse pan")
+            expect(zip(steps, steps.dropFirst()).allSatisfy { $1 <= $0 + 1e-9 && $0 - $1 < steps[0] * 0.16 },
+                   "braking into a nearby target must slow down smoothly and stay settled")
+        }
+    }
+
     // --- Click chaining ------------------------------------------------------
     var chainSettings = ProjectSettings()
     chainSettings.zoomScale = 1.75
@@ -478,6 +505,13 @@ func zoomMotionFailures() -> [String] {
     TimelineMath.regenerateAutomaticZoomSegments(in: &navigation)
     expect(TimelineMath.zoomTimingLimit(for: navigation.zoomSegments[0], in: navigation) == 2,
            "a trace boundary before an edit cut limits the inspector's speed edit")
+    var continuous = navigation
+    continuous.interactionTrace?.events.remove(at: 1)
+    expect(TimelineMath.zoomTimingLimit(for: navigation.zoomSegments[0], in: continuous) == 4,
+           "an uninterrupted cursor trace still respects the next video cut")
+    continuous.interactionTrace?.events[1].geometryGeneration = 1
+    expect(TimelineMath.zoomTimingLimit(for: navigation.zoomSegments[0], in: continuous) == 2.1,
+           "a changed capture geometry also limits zoom timing edits")
     TimelineMath.setAutomaticZoomTiming(in: &navigation, hold: 2)
     expect(navigation.zoomSegments[0].end <= 2
            && TimelineMath.zoomState(at: 2.5, segments: navigation.zoomSegments, settings: navigation.settings).scale == 1,

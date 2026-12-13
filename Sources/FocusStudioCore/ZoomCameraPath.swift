@@ -210,7 +210,7 @@ private struct AutomaticShot {
             let previous = compiled.last
             let start = arrival.start
             let source = previous?.pose(at: start, style: settings.screenAnimation) ?? target
-            let velocity = previous?.velocity(at: start, style: settings.screenAnimation) ?? .zero
+            var velocity = previous?.velocity(at: start, style: settings.screenAnimation) ?? .zero
             let distance = hypot(target.y - source.y, target.z - source.z)
             // Only borrow time actually shared by both cues. Explicit transition
             // durations and typing focus arrive exactly at the editor's boundary.
@@ -220,7 +220,19 @@ private struct AutomaticShot {
             // Integrating a smooth stop travels at most half the braking time
             // times the incoming speed. Bound that distance in visible-frame units.
             let screenSpeed = hypot(velocity.y, velocity.z) * max(source.x, target.x)
-            let brake = min(0.17, arrival.easeIn, screenSpeed > 0 ? 0.09 / screenSpeed : 0.17)
+            var brake = SIMD4(repeating: min(0.17, arrival.easeIn, screenSpeed > 0 ? 0.09 / screenSpeed : 0.17))
+            // A new click can land just ahead of an unfinished pan. Stop the
+            // inherited drift by that coordinate (v * duration / 2), or it
+            // would overshoot and then pan backwards. Keep the other axis
+            // independent and allow a real reversal to brake normally.
+            for axis in 1...2 where velocity[axis] != 0 {
+                let remaining = target[axis] - source[axis]
+                if remaining == 0 {
+                    velocity[axis] = 0
+                } else if remaining.sign == velocity[axis].sign {
+                    brake[axis] = min(brake[axis], 2 * remaining / velocity[axis])
+                }
+            }
             let motion = previous?.motion(at: start, settings: settings) ?? .zero
             compiled.append(CameraMove(cue: cue, start: start, lensDuration: arrival.easeIn,
                                        panDuration: arrival.easeIn + extendedPan, source: source,
@@ -262,7 +274,7 @@ private struct CameraMove {
     let start, lensDuration, panDuration: Double
     /// Components are magnification, focal x/y and cursor-follow rate.
     let source, target, incomingVelocity: SIMD4<Double>
-    let brakeDuration: Double
+    let brakeDuration: SIMD4<Double>
     let priorMotion: SIMD3<Double>
     let startsShot: Bool
 
@@ -276,7 +288,8 @@ private struct CameraMove {
         // Integrate velocity falling from its measured value to zero on a
         // smoothstep. Acceleration is zero at both ends of this short brake.
         // The destination then takes over the extrapolated position exactly.
-        let u = brakeDuration > 0 ? min(1, elapsed / brakeDuration) : 1
+        // A zero-duration move already returned its destination above.
+        let u = pointwiseMin(elapsed / brakeDuration, SIMD4(repeating: 1))
         let distance = brakeDuration * (u - u * u * u * (1 - 0.5 * u))
         let origin = source + incomingVelocity * distance
         return origin + (target - origin) * SIMD4(zoom, focus, focus, focus)

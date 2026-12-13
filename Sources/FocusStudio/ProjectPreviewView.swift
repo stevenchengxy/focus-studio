@@ -1,7 +1,55 @@
 import AVFoundation
 import AVKit
+import FocusStudioAutomation
 import FocusStudioCore
 import SwiftUI
+
+/// Finish the frame being decoded, then chase only the newest position.
+/// Cancelling on every pointer event starves reverse seeks on long GOPs.
+@MainActor
+final class PreviewSeekQueue {
+    typealias Decode = (Double, @escaping @MainActor @Sendable (Bool) -> Void) -> Void
+    private let timeout: Duration
+    private var active: UUID?
+    private var pending: Double?
+    private var watchdog: Task<Void, Never>?
+    var isSeeking: Bool { active != nil }
+
+    init(timeout: Duration = .seconds(2)) { self.timeout = timeout }
+
+    func reset() {
+        active = nil
+        pending = nil
+        watchdog?.cancel()
+        watchdog = nil
+    }
+
+    func submit(_ seconds: Double, retry: Bool = true, decode: @escaping Decode,
+                cancel: @escaping () -> Void, settled: @escaping (Bool) -> Void) {
+        guard active == nil else { pending = seconds; return }
+        let id = UUID()
+        active = id
+        let complete: @MainActor @Sendable (Bool) -> Void = { [weak self] finished in
+            guard let self, self.active == id else { return }
+            let latest = self.pending
+            self.reset()
+            if let latest, latest != seconds {
+                self.submit(latest, decode: decode, cancel: cancel, settled: settled)
+            } else if !finished && retry {
+                self.submit(seconds, retry: false, decode: decode, cancel: cancel, settled: settled)
+            } else {
+                settled(finished)
+            }
+        }
+        watchdog = Task { [timeout] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            guard !Task.isCancelled else { return }
+            cancel()
+            complete(false)
+        }
+        decode(seconds, complete)
+    }
+}
 
 struct ProjectPreviewView: View {
     let project: RecordingProject
@@ -9,10 +57,7 @@ struct ProjectPreviewView: View {
     @Binding var isPlaying: Bool
     var seekRevision: Int
     @Binding var renderError: String?
-    @State private var isSeeking = false
-    @State private var pendingSeekTime: Double?
-    @State private var seekTask: Task<Void, Never>?
-    @State private var seekTaskGeneration = UUID()
+    @State private var seeks = PreviewSeekQueue()
 
     @State private var player = AVPlayer()
     @State private var isLoading = true
@@ -67,6 +112,10 @@ struct ProjectPreviewView: View {
         .task(id: renderKey) {
             let generation = UUID()
             renderGeneration = generation
+            // Keep the user's play intent, but never play stale audio while
+            // rebuilding or waiting for the inspector debounce to settle.
+            player.pause()
+            cancelSeeks()
             isLoading = true
             renderError = nil
             do {
@@ -78,23 +127,15 @@ struct ProjectPreviewView: View {
                 let item = try await ProjectVideoRenderer.makePlayerItem(project: project)
                 guard !Task.isCancelled, isVisible, renderGeneration == generation else { return }
                 player.replaceCurrentItem(with: item)
-                // A composition rebuild follows every clip/audio/transition
-                // edit. The default seek tolerance can land on a nearby key
-                // frame and silently move the editor playhead by ~0.2 s.
-                // Keep the requested output-frame position across rebuilds.
-                await player.seek(
-                    to: CMTime(seconds: playbackClock.time, preferredTimescale: 60_000),
-                    toleranceBefore: .zero,
-                    toleranceAfter: .zero
-                )
-                guard !Task.isCancelled, isVisible, renderGeneration == generation else { return }
+                // Scrubs during preparation have already updated the clock.
+                seekToClock()
             } catch is CancellationError {
                 return
             } catch {
-                guard isVisible, renderGeneration == generation else { return }
+                guard !Task.isCancelled, isVisible, renderGeneration == generation else { return }
+                player.replaceCurrentItem(with: nil)
+                isPlaying = false
                 renderError = error.localizedDescription
-            }
-            if isVisible, renderGeneration == generation {
                 isLoading = false
                 reconcilePlayback()
             }
@@ -112,11 +153,7 @@ struct ProjectPreviewView: View {
         .onDisappear {
             isVisible = false
             renderGeneration = UUID()
-            seekTaskGeneration = UUID()
-            seekTask?.cancel()
-            seekTask = nil
-            pendingSeekTime = nil
-            isSeeking = false
+            cancelSeeks()
             player.pause()
             removeTimeObserver()
             player.replaceCurrentItem(with: nil)
@@ -125,42 +162,36 @@ struct ProjectPreviewView: View {
             reconcilePlayback()
         }
         .onChange(of: seekRevision) { _, _ in
-            guard isVisible else { return }
-            isSeeking = true
-            player.pause()
-            // Dragging the ruler can submit many positions before AVPlayer
-            // decodes one exact frame. Keep the newest position and allow only
-            // one seek at a time, so obsolete decode requests cannot pile up.
-            pendingSeekTime = playbackClock.time
-            if seekTask != nil { player.currentItem?.cancelPendingSeeks() }
-            drainSeeksIfNeeded()
+            guard isVisible, player.currentItem != nil, !isLoading || seeks.isSeeking else { return }
+            seekToClock()
         }
     }
 
-    private func drainSeeksIfNeeded() {
-        guard seekTask == nil else { return }
-        let generation = UUID()
-        seekTaskGeneration = generation
-        seekTask = Task { @MainActor in
-            while !Task.isCancelled, seekTaskGeneration == generation,
-                  let seconds = pendingSeekTime {
-                pendingSeekTime = nil
-                await player.seek(
-                    to: CMTime(seconds: seconds, preferredTimescale: 60_000),
-                    toleranceBefore: .zero,
-                    toleranceAfter: .zero
-                )
-                if pendingSeekTime != nil {
-                    // Limit continuous scrubbing to the display cadence while
-                    // preserving the final exact frame after the drag stops.
-                    try? await Task.sleep(for: .milliseconds(16))
-                }
+    private func cancelSeeks() {
+        guard seeks.isSeeking else { return }
+        seeks.reset()
+        player.currentItem?.cancelPendingSeeks()
+    }
+
+    private func seekToClock() {
+        if !seeks.isSeeking { player.pause() }
+        // Rebuilds and scrubs share one queue and exact output-frame precision.
+        seeks.submit(playbackClock.takeSeekTarget(), decode: { [player] seconds, complete in
+            player.seek(to: CMTime(seconds: seconds, preferredTimescale: 60_000),
+                        toleranceBefore: .zero, toleranceAfter: .zero) { finished in
+                Task { @MainActor in complete(finished) }
             }
-            if seekTaskGeneration == generation {
-                seekTask = nil
-                isSeeking = false
-                reconcilePlayback()
+        }, cancel: { [player] in player.currentItem?.cancelPendingSeeks() }) { finished in
+            isLoading = false
+            if finished {
+                renderError = nil
+            } else if !playbackClock.hasPendingSeek {
+                isPlaying = false
+                playbackClock.update(player.currentTime().seconds.clamped(to: 0...max(playbackDuration, 0.001)))
+                renderError = (player.currentItem?.error ?? player.error)?.localizedDescription
+                    ?? L10n.tr("Frame unavailable. Seek again to retry.")
             }
+            reconcilePlayback()
         }
     }
 
@@ -169,7 +200,7 @@ struct ProjectPreviewView: View {
         // Seeking after reaching the end can reset AVPlayer's rate to zero.
         // Apply the latest intent only after the last exact seek completes;
         // an earlier Play must never override a newer Pause while decoding.
-        if isPlaying, !isLoading, !isSeeking { player.play() }
+        if isPlaying, player.currentItem != nil, !isLoading, !seeks.isSeeking, !playbackClock.hasPendingSeek { player.play() }
         else { player.pause() }
     }
 
@@ -211,7 +242,7 @@ struct ProjectPreviewView: View {
             queue: .main
         ) { time in
             MainActor.assumeIsolated {
-                guard isVisible, !isSeeking, !isLoading else { return }
+                guard isVisible, isPlaying, !seeks.isSeeking, !isLoading, !playbackClock.hasPendingSeek else { return }
                 let seconds = time.seconds
                 guard seconds.isFinite else { return }
                 playbackClock.update(seconds.clamped(to: 0...max(playbackDuration, 0.001)))

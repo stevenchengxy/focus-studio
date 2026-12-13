@@ -168,6 +168,45 @@ public enum CursorMotion {
         return progress <= 0.5 ? phase : 1 - phase
     }
 
+    /// A free move may visit a control and immediately double back without
+    /// clicking or dwelling there. Keep one apex per sustained reversal.
+    private static func turnarounds(_ samples: [CursorSample]) -> [CursorSample] {
+        guard samples.count >= 5, samples.last!.time - samples[0].time >= 0.24 else { return [] }
+        let window = 0.20
+        var left = 0, right = 0
+        var turns: [CursorSample] = []
+        var bestScore = 0.0
+        for index in 2..<(samples.count - 2) {
+            let p = samples[index]
+            while left < index, samples[left + 1].time <= p.time - window + 1e-9 { left += 1 }
+            while right + 1 < samples.count, samples[right].time < p.time + window - 1e-9 { right += 1 }
+            let a = samples[left], b = samples[right]
+            guard p.time - a.time >= 0.12, b.time - p.time >= 0.12 else { continue }
+            let ax = p.x - a.x, ay = p.y - a.y, bx = p.x - b.x, by = p.y - b.y
+            let incoming = hypot(ax, ay), outgoing = hypot(bx, by)
+            // Substantial displacement on both sides and a heading change
+            // of at least 120 degrees. Ordinary bends still straighten.
+            guard min(incoming, outgoing) >= 0.04,
+                  ax * bx + ay * by >= 0.5 * incoming * outgoing else { continue }
+            // The neighbouring observations must support both directions,
+            // even when the apex or one edge of the window is an outlier.
+            let before = samples[index - 1], after = samples[index + 1]
+            guard ax * (p.x - before.x) + ay * (p.y - before.y) >= 0,
+                  bx * (p.x - after.x) + by * (p.y - after.y) >= 0,
+                  hypot(p.x - before.x, p.y - before.y) < incoming * 0.4,
+                  hypot(p.x - after.x, p.y - after.y) < outgoing * 0.4 else { continue }
+            let score = incoming + outgoing
+            if let last = turns.last, p.time - last.time < window {
+                guard score > bestScore else { continue }
+                turns[turns.count - 1] = p
+            } else {
+                turns.append(p)
+            }
+            bestScore = score
+        }
+        return turns
+    }
+
     private static func finishContinuousSpan(
         _ samples: [CursorSample], clickTimes: Set<Double>, sigma: Double
     ) -> [CursorSample] {
@@ -229,27 +268,36 @@ public enum CursorMotion {
             let freeArrow = kind == .arrow && (nextChange == changes.count || samples[changes[nextChange]].time >= b.time)
             // Only confirmed free-arrow travel is replanned. Long gestures
             // and unknown button states retain their route. Dragging stays verbatim.
-            let glide = !dragging && !dwelling && observed.isDragging == false
-                && freeArrow && duration >= 0.12 && duration <= 2.5 && distance >= 0.012
+            let freeMove = !dwelling && observed.isDragging == false
+                && freeArrow && duration >= 0.12 && duration <= 2.5
+            let turns = freeMove ? turnarounds(raw) : []
+            let glide = freeMove && (distance >= 0.012 || !turns.isEmpty)
             if dragging {
                 for point in raw where output.last?.time != point.time { output.append(point) }
                 continue
             }
             let count = max(1, Int((duration * pathSampleRate - 1e-9).rounded(.up)))
             let times = (0...count).map { $0 == count ? b.time : min(b.time, a.time + Double($0) / pathSampleRate) }
+            var start = a, end = turns.first ?? b
+            var nextTurn = 0
             var path = times.map { time -> CursorSample in
                 var point = TimelineMath.cursorPosition(at: time, samples: raw) ?? a
                 point.time = time
                 if dwelling || glide {
-                    let progress = ((time - a.time) / duration).clamped(to: 0...1)
-                    // Slow, deliberate movements keep their linear pacing; a
-                    // normal reposition gets one ease-in/out for the WHOLE leg.
+                    if time > end.time {
+                        start = end
+                        nextTurn += 1
+                        end = nextTurn < turns.count ? turns[nextTurn] : b
+                    }
+                    let leg = end.time - start.time
+                    let progress = ((time - start.time) / leg).clamped(to: 0...1)
+                    // Slow, deliberate movements keep their linear pacing.
                     let phase: Double
                     if dwelling { phase = TimelineMath.smootherStep(progress) }
-                    else if distance / duration < 0.05 { phase = progress }
-                    else { phase = glidePhase(progress, duration: duration, sigma: sigma) }
-                    point.x = a.x + (b.x - a.x) * phase
-                    point.y = a.y + (b.y - a.y) * phase
+                    else if turns.isEmpty && distance / duration < 0.05 { phase = progress }
+                    else { phase = glidePhase(progress, duration: leg, sigma: sigma) }
+                    point.x = start.x + (end.x - start.x) * phase
+                    point.y = start.y + (end.y - start.y) * phase
                 }
                 return point
             }
@@ -483,12 +531,8 @@ public enum CursorFollow {
     // an authored pan and its follow offset do not compete during handoff.
     private struct EdgePan {
         private static let radius = Int(CursorFollow.sampleRate * 0.20)
-        private static let normal = window(radius: radius)
-        private static let fast = window(radius: Int((CursorFollow.sampleRate * 0.08).rounded()))
-        private static func window(radius: Int) -> [Double] {
-            (-radius...radius).map { tick in
-                (1 + cos(.pi * Double(tick) / Double(radius))) / (2 * Double(radius))
-            }
+        private static let weights = (-radius...radius).map { tick in
+            (1 + cos(.pi * Double(tick) / Double(radius))) / (2 * Double(radius))
         }
 
         private struct Frame {
@@ -496,16 +540,20 @@ public enum CursorFollow {
             let base: Double
             let half: Double
             let pointer: Double
+            var position: Double
+            var range: ClosedRange<Double>
         }
         private var frames: [Frame] = []
         private var contacts: [Int] = []
 
         mutating func append(_ axis: FramingAxis, base: Double, half: Double, pointer: Double) {
             if axis.reachedEdge { contacts.append(frames.count) }
-            frames.append(Frame(center: base + axis.position, base: base, half: half, pointer: pointer))
+            let center = base + axis.position
+            frames.append(Frame(center: center, base: base, half: half, pointer: pointer,
+                                position: center, range: center...center))
         }
 
-        mutating func finish(into result: inout [Sample], axis: WritableKeyPath<Sample, Double>) {
+        mutating func finish(into result: inout [Sample], axis: WritableKeyPath<Sample, Double>, travel: Double) {
             guard !frames.isEmpty else { return }
             defer {
                 frames.removeAll(keepingCapacity: true)
@@ -514,6 +562,7 @@ public enum CursorFollow {
             guard frames.count > 1, !contacts.isEmpty else { return }
             let first = result.count - frames.count
             var next = 0
+            var repairs: [ClosedRange<Int>] = []
             let radius = Self.radius
             for index in frames.indices {
                 while next + 1 < contacts.count && abs(contacts[next + 1] - index) <= abs(contacts[next] - index) {
@@ -522,35 +571,54 @@ public enum CursorFollow {
                 let distance = abs(contacts[next] - index)
                 guard distance < 2 * radius else { continue }
                 let frame = frames[index]
-                // Shorten the window for a flick before the visibility limit
-                // has to make a large correction. Use the peak displacement
-                // across the approach so the blend survives the sudden stop.
-                var peak = 0.0
-                for j in max(1, index - radius)...min(frames.count - 1, index + radius) {
-                    peak = max(peak, abs(frames[j].pointer - frames[j - 1].pointer) / frames[j].half)
+                var center = 0.0
+                for (tap, weight) in Self.weights.enumerated() {
+                    let source = (index + tap - radius + 2).clamped(to: 0...(frames.count - 1))
+                    center += frames[source].center * weight
                 }
-                func average(_ weights: [Double], lead: Int) -> Double {
-                    var center = 0.0
-                    for (tap, weight) in weights.enumerated() {
-                        let source = (index + tap - weights.count / 2 + lead).clamped(to: 0...(frames.count - 1))
-                        center += frames[source].center * weight
-                    }
-                    return center
-                }
-                var center = average(Self.normal, lead: 2)
-                if peak > 0.30 {
-                    let weight = TimelineMath.smootherStep((peak - 0.30) / 0.70)
-                    center += (average(Self.fast, lead: 1) - center) * weight
-                }
-                // Don't let lookahead lose either end of a very fast movement.
-                // Respect a deliberately weaker follow or an isolated jump.
-                let margin = max(frame.half * 0.96, abs(frame.pointer - frame.center))
-                center = center.clamped(to: (frame.pointer - margin)...(frame.pointer + margin))
                 let boundary = min(index, frames.count - 1 - index)
                 let blend = TimelineMath.smootherStep(min(2 - Double(distance) / Double(radius), 2 * Double(boundary) / Double(radius)))
-                let position = frame.center + (center - frame.center) * blend
-                result[first + index][keyPath: axis] = position.clamped(to: frame.half...(1 - frame.half)) - frame.base
+                let desired = frame.center + (center - frame.center) * blend
+                // Only confirmed, uninterrupted pans may override an existing
+                // composition. Keep deliberate weak follow and cut edges intact.
+                let margin = travel == 1 && blend == 1 ? frame.half * 0.94
+                    : max(frame.half * 0.96, abs(frame.pointer - frame.center))
+                let bounds = frame.half...(1 - frame.half)
+                let lower = (frame.pointer - margin).clamped(to: bounds)
+                let upper = (frame.pointer + margin).clamped(to: bounds)
+                frames[index].range = lower...upper
+                frames[index].position = desired.clamped(to: lower...upper)
+
+                // A pointwise clamp leaves a sharp kink on the frame where
+                // the pointer hits the margin. Repair only its neighbourhood.
+                if frames[index].position != desired, frames.count >= 5 {
+                    let low = max(2, index - radius), high = min(frames.count - 3, index + radius)
+                    if let last = repairs.last, low <= last.upperBound {
+                        repairs[repairs.count - 1] = last.lowerBound...high
+                    } else { repairs.append(low...high) }
+                }
             }
+            for range in repairs {
+                // Minimize the squared second differences of the camera path
+                // subject to keeping the hotspot in view. Alternating passes
+                // avoid biasing either direction. One pass pair per radius tick.
+                for _ in 0..<radius {
+                    for i in range { relax(at: i) }
+                    for i in range.reversed() { relax(at: i) }
+                }
+            }
+            for (index, frame) in frames.enumerated() where frame.position != frame.center {
+                result[first + index][keyPath: axis] = frame.position - frame.base
+            }
+        }
+
+        private mutating func relax(at i: Int) {
+            let left = frames[i - 1].position, right = frames[i + 1].position
+            let outer = frames[i - 2].position + frames[i + 2].position
+            let next = (4 * (left + right) - outer) / 6
+            // Do not introduce reversals while easing a straight stroke.
+            let bounded = next.clamped(to: min(left, right)...max(left, right))
+            frames[i].position = bounded.clamped(to: frames[i].range)
         }
     }
 
@@ -635,8 +703,8 @@ public enum CursorFollow {
             while nextCut < cuts.count, cuts[nextCut] <= time { nextCut += 1 }
             let available = cursorIsAvailable?(time) ?? true
             if crossedCut || !available || zoom.scale <= 1.001 {
-                horizontal.finish(into: &result, axis: \.dx)
-                vertical.finish(into: &result, axis: \.dy)
+                horizontal.finish(into: &result, axis: \.dx, travel: travel)
+                vertical.finish(into: &result, axis: \.dy, travel: travel)
                 x = FramingAxis(); y = FramingAxis(); startPointer = nil; movedDuringTransition = false; followSince = nil
             }
             if available && zoom.scale > 1.001 && !crossedCut {
@@ -706,15 +774,15 @@ public enum CursorFollow {
                     horizontal.append(x, base: zoom.centerX, half: half, pointer: pointer.x)
                     vertical.append(y, base: zoom.centerY, half: half, pointer: pointer.y)
                 } else {
-                    horizontal.finish(into: &result, axis: \.dx)
-                    vertical.finish(into: &result, axis: \.dy)
+                    horizontal.finish(into: &result, axis: \.dx, travel: travel)
+                    vertical.finish(into: &result, axis: \.dy, travel: travel)
                 }
             }
             result.append(Sample(time: time, dx: x.position, dy: y.position))
             previous = zoom
         }
-        horizontal.finish(into: &result, axis: \.dx)
-        vertical.finish(into: &result, axis: \.dy)
+        horizontal.finish(into: &result, axis: \.dx, travel: travel)
+        vertical.finish(into: &result, axis: \.dy, travel: travel)
         return result
     }
 

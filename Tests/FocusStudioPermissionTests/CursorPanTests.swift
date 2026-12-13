@@ -96,9 +96,15 @@ func cursorPanFailures() -> [String] {
     _ = sweep(from: 0.28, to: 0.89, duration: 0.4, scale: 2.5, click: true)
     _ = sweep(from: 0.25, to: 0.98, duration: 0.8, scale: 2.5)
     _ = sweep(from: 0.75, to: 0.02, duration: 0.8, scale: 2.5)
+    for magnification in [1.75, 2.5] {
+        _ = sweep(from: 0.15, to: 0.95, duration: 0.14, scale: magnification, click: true)
+        _ = sweep(from: 0.85, to: 0.05, duration: 0.14, scale: magnification, click: true)
+    }
     let flick = sweep(from: 0.15, to: 0.95, duration: 0.14, scale: 3, click: true)
     let flickSpeeds = zip(flick, flick.dropFirst()).map { $1 - $0 }
-    expect(zip(flickSpeeds, flickSpeeds.dropFirst()).allSatisfy { abs($1 - $0) < 210 },
+    expect(flickSpeeds.allSatisfy { abs($0) < 530 },
+           "a 140 ms flick should spread edge catch-up across multiple frames")
+    expect(zip(flickSpeeds, flickSpeeds.dropFirst()).allSatisfy { abs($1 - $0) < 160 },
            "a short, high-magnification flick must not snap to the safety margin")
     let quick = sweep(from: 0.5, to: 0.91, duration: 0.32, scale: 2, smooth: false)
     let speeds = zip(quick, quick.dropFirst()).map { $1 - $0 }

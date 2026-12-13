@@ -326,7 +326,15 @@ public enum TimelineMath {
     }
 
     public static func zoomTimingLimit(for segment: ZoomSegment, in project: RecordingProject) -> Double {
-        let trace = project.interactionTrace?.resolved(duration: project.duration)
+        // A continuous capture with one geometry has no trace cuts. Avoid
+        // sorting and materializing its entire cursor path on every slider tick.
+        // For potential cuts, retain the resolver's validation and ID semantics.
+        let trace = project.interactionTrace.flatMap { trace -> InteractionTraceResolution? in
+            guard let first = trace.events.first, trace.events.contains(where: {
+                $0.kind == .discontinuity || $0.geometryGeneration != first.geometryGeneration
+            }) else { return nil }
+            return trace.resolved(duration: project.duration)
+        }
         return zoomTimingLimit(after: segment.start, cuts: zoomCuts(in: project, trace: trace), duration: project.duration)
     }
 
