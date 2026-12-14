@@ -73,6 +73,36 @@ public enum CursorMotion {
         var end: Double
         var x: Double
         var y: Double
+        var tremor: Bool
+    }
+
+    /// Count excess travel relative to the intended motion. A steady nudge
+    /// has no residual, and a single out-and-back covers only twice its peak.
+    /// For longer sweeps, measure against progress along the line so varying
+    /// speed does not look like lateral shake. Reject substantial backtracking.
+    private static func repeatedCorrections(_ points: ArraySlice<CursorSample>, tolerance: Double) -> Bool {
+        guard points.count >= 9, let a = points.first, let b = points.last,
+              b.time - a.time >= 0.32 else { return false }
+        let duration = b.time - a.time
+        let vx = b.x - a.x, vy = b.y - a.y
+        let lengthSquared = vx * vx + vy * vy
+        var peak = 0.0, travel = 0.0, lastX = 0.0, lastY = 0.0
+        var u = 0.0
+        for p in points {
+            if lengthSquared >= 0.04 * 0.04 {
+                u = (((p.x - a.x) * vx + (p.y - a.y) * vy) / lengthSquared).clamped(to: u...1)
+            } else {
+                u = (p.time - a.time) / duration
+            }
+            let dx = p.x - a.x - vx * u
+            let dy = p.y - a.y - vy * u
+            peak = max(peak, hypot(dx, dy))
+            if peak > tolerance { return false }
+            travel += hypot(dx - lastX, dy - lastY)
+            lastX = dx
+            lastY = dy
+        }
+        return peak > 0.0005 && travel >= max(5.5, 5 * duration) * peak
     }
 
     /// Capture is event-driven. A stationary pointer may be represented by
@@ -134,9 +164,14 @@ public enum CursorMotion {
     /// A fixed spatial cluster with no sustained direction. Unlike overlapping
     /// sliding windows, this cannot grow into an indefinitely drifting "pause".
     /// A trend check also protects deliberate slow movement within a small area.
-    private static func stationaryDwells(_ samples: [CursorSample]) -> [Dwell] {
+    private static func stationaryDwells(_ samples: [CursorSample], tremor: Bool = false) -> [Dwell] {
         guard samples.count > 2 else { return [] }
-        let radius = 0.003
+        let radius = tremor ? 0.013 : 0.003
+        let maxIntervals = tremor ? 512 : 256
+        func moving(_ a: CursorSample, _ b: CursorSample) -> Bool {
+            let edge = tremor ? min(0.005, 0.25 * (b.time - a.time)) : 0.0015
+            return hypot(b.x - a.x, b.y - a.y) > edge
+        }
         var result: [Dwell] = []
         var lower = 0
         while lower + 1 < samples.count {
@@ -144,14 +179,12 @@ public enum CursorMotion {
             guard first.isDragging == false else { lower += 1; continue }
             var upper = lower
             var xmin = first.x, xmax = first.x, ymin = first.y, ymax = first.y
-            var travel = 0.0
             // Bound the search even for unusually dense imported metadata.
-            while upper + 1 < samples.count && upper - lower < 256 {
+            while upper + 1 < samples.count && upper - lower < maxIntervals {
                 let next = samples[upper + 1]
                 guard next.isDragging == false,
                       next.time - first.time <= 2,
                       hypot(max(xmax, next.x) - min(xmin, next.x), max(ymax, next.y) - min(ymin, next.y)) <= radius * 2 else { break }
-                travel += hypot(next.x - samples[upper].x, next.y - samples[upper].y)
                 upper += 1
                 xmin = min(xmin, next.x); xmax = max(xmax, next.x)
                 ymin = min(ymin, next.y); ymax = max(ymax, next.y)
@@ -160,21 +193,31 @@ public enum CursorMotion {
             // spatial box. Do not let that edge turn a true pause into apparent
             // monotonic movement (or freeze the first step of the next gesture).
             var settledLower = lower, settledUpper = upper
-            while settledUpper > settledLower + 1,
-                  hypot(samples[settledLower + 1].x - samples[settledLower].x,
-                        samples[settledLower + 1].y - samples[settledLower].y) > 0.0015 {
+            while settledUpper > settledLower + 1, moving(samples[settledLower], samples[settledLower + 1]) {
                 settledLower += 1
             }
-            while settledUpper > settledLower + 1,
-                  hypot(samples[settledUpper].x - samples[settledUpper - 1].x,
-                        samples[settledUpper].y - samples[settledUpper - 1].y) > 0.0015 {
+            while settledUpper > settledLower + 1, moving(samples[settledUpper - 1], samples[settledUpper]) {
                 settledUpper -= 1
             }
             let settledFirst = samples[settledLower]
             let duration = samples[settledUpper].time - settledFirst.time
             guard duration >= 0.12 else { lower += 1; continue }
             let values = samples[settledLower...settledUpper]
-            travel = zip(values, values.dropFirst()).reduce(0) { $0 + hypot($1.1.x - $1.0.x, $1.1.y - $1.0.y) }
+            if tremor && !repeatedCorrections(values, tolerance: radius * 2) { lower += 1; continue }
+            var travel = 0.0, xTravel = 0.0, yTravel = 0.0
+            for (a, b) in zip(values, values.dropFirst()) {
+                xTravel += abs(b.x - a.x)
+                yTravel += abs(b.y - a.y)
+                travel += hypot(b.x - a.x, b.y - a.y)
+            }
+            let netX = abs(samples[settledUpper].x - settledFirst.x)
+            let netY = abs(samples[settledUpper].y - settledFirst.y)
+            // Vertical tremor must not erase a coherent horizontal adjustment
+            // (or vice versa), even when total travel dwarfs the net distance.
+            if tremor && (netX > max(0.0005, xTravel * 0.65) || netY > max(0.0005, yTravel * 0.65)) {
+                lower += 1
+                continue
+            }
             let count = Double(values.count)
             let meanTime = values.reduce(0) { $0 + $1.time - settledFirst.time } / count
             let meanX = values.reduce(0) { $0 + $1.x } / count
@@ -188,14 +231,16 @@ public enum CursorMotion {
             }
             let driftSpeed = hypot(covarianceX, covarianceY) / max(1e-12, variance)
             let trend = driftSpeed * duration
-            let net = hypot(samples[settledUpper].x - settledFirst.x, samples[settledUpper].y - settledFirst.y)
+            let net = hypot(netX, netY)
             // A monotonic 2 px adjustment is movement, whereas a stationary
             // cluster containing 2 px hand tremor should settle at one position.
-            guard trend <= 0.0012, driftSpeed <= 0.0015, travel < 0.0001 || net / max(travel, 1e-12) < 0.45 else {
+            guard trend <= (tremor ? 0.006 : 0.0012), driftSpeed <= (tremor ? 0.01 : 0.0015),
+                  travel < 0.0001 || net / max(travel, 1e-12) < 0.45 else {
                 lower += 1
                 continue
             }
-            let dwell = Dwell(start: settledFirst.time, end: samples[settledUpper].time, x: meanX, y: meanY)
+            let dwell = Dwell(start: settledFirst.time, end: samples[settledUpper].time,
+                              x: meanX, y: meanY, tremor: tremor)
             // Merge only around the FIRST cluster centre, never an evolving one.
             if var prior = result.last, dwell.start - prior.end <= 1 / pathSampleRate + 1e-9,
                values.allSatisfy({ hypot($0.x - prior.x, $0.y - prior.y) <= radius }) {
@@ -205,6 +250,33 @@ public enum CursorMotion {
             lower = settledUpper + 1
         }
         return result
+    }
+
+    /// Preserve a long, slow adjustment as one gesture, rather than fitting
+    /// consecutive stationary clusters that jump between slightly different means.
+    private static func dwellCandidates(in points: [CursorSample], stabilize: Bool) -> [Dwell] {
+        guard stabilize, let a = points.first, let b = points.last,
+              a.isDragging == false, b.time - a.time >= 0.32 else { return stationaryDwells(points) }
+        if hypot(b.x - a.x, b.y - a.y) < 0.04 && repeatedCorrections(points[...], tolerance: 0.014) {
+            // Exact rests, clicks and button changes have already split the
+            // gesture. Do not turn individual tremor peaks into new anchors.
+            return []
+        }
+        let fine = stationaryDwells(points)
+        // Avoid a second cluster scan of dense repeated samples or a steady
+        // adjustment. Either must reverse at least one axis to be tremor.
+        let sx = b.x >= a.x ? 1.0 : -1.0, sy = b.y >= a.y ? 1.0 : -1.0
+        guard zip(points, points.dropFirst()).contains(where: { p, q in
+            (q.x - p.x) * sx < 0 || (q.y - p.y) * sy < 0
+        }) else { return fine }
+        let holds = stationaryDwells(points, tremor: true)
+        guard !holds.isEmpty else { return fine }
+        var next = 0
+        let separate = fine.filter { candidate in
+            while next < holds.count && holds[next].end < candidate.start { next += 1 }
+            return next == holds.count || candidate.end < holds[next].start
+        }
+        return (separate + holds).sorted { $0.start < $1.start }
     }
 
     /// Join two half smoother-step curves with a constant-speed middle.
@@ -330,6 +402,7 @@ public enum CursorMotion {
             }
         }
         let actionBoundaries = anchors.keys.sorted()
+        let stabilize = sigma >= smoothingSigma(for: .smooth)
         var dwells: [Dwell] = []
         var sampleIndex = 0
         for (start, end) in zip(actionBoundaries, actionBoundaries.dropFirst()) {
@@ -338,13 +411,37 @@ public enum CursorMotion {
             while upper + 1 < samples.count, samples[upper + 1].time <= end { upper += 1 }
             // A synthetic hold can lie between observations. Exclude the
             // pre-gap point from the new gesture's stationary cluster.
-            let candidates = stationaryDwells(Array(samples[sampleIndex...upper].drop(while: { $0.time < start })))
-            for dwell in candidates {
+            let points = Array(samples[sampleIndex...upper].drop(while: { $0.time < start }))
+            let candidates = dwellCandidates(in: points, stabilize: stabilize)
+            for (index, candidate) in candidates.enumerated() {
+                var dwell = candidate
+                // The final mouse-down can be a separate event just beyond the
+                // cluster. Pin to that action only when the intervening samples
+                // stay on the same target. Never bridge a departure or a drag.
+                if dwell.tremor {
+                    if index == 0, dwell.start - start <= 0.05, fixedPositions.contains(start),
+                       let p = anchors[start], hypot(p.x - dwell.x, p.y - dwell.y) <= 0.003,
+                       points.prefix(while: { $0.time < dwell.start }).allSatisfy({ hypot($0.x - p.x, $0.y - p.y) <= 0.013 }) {
+                        dwell.start = start
+                        dwell.x = p.x
+                        dwell.y = p.y
+                    }
+                    if index == candidates.count - 1, end - dwell.end <= 0.05, fixedPositions.contains(end),
+                       let p = anchors[end], hypot(p.x - dwell.x, p.y - dwell.y) <= 0.003,
+                       points.reversed().prefix(while: { $0.time > dwell.end }).allSatisfy({ hypot($0.x - p.x, $0.y - p.y) <= 0.013 }) {
+                        dwell.end = end
+                        dwell.x = p.x
+                        dwell.y = p.y
+                    }
+                }
                 dwells.append(dwell)
                 for time in [dwell.start, dwell.end] {
                     var point = TimelineMath.cursorPosition(at: time, samples: samples) ?? first
                     point.time = time
-                    if !fixedPositions.contains(time) { point.x = dwell.x; point.y = dwell.y }
+                    if !fixedPositions.contains(time) {
+                        point.x = dwell.x
+                        point.y = dwell.y
+                    }
                     anchors[time] = point
                 }
             }
@@ -376,12 +473,14 @@ public enum CursorMotion {
                 nextChange += 1
             }
             let freeArrow = kind == .arrow && (nextChange == changes.count || samples[changes[nextChange]].time >= b.time)
-            // Only confirmed free-arrow travel is replanned. Long gestures
-            // and unknown button states retain their route. Dragging stays verbatim.
+            // Preserve the normal easing for free-arrow travel. Only suppress
+            // turns when the whole span supports repeated small corrections.
             let freeMove = !dwelling && observed.isDragging == false
                 && freeArrow && duration >= 0.12 && duration <= 2.5
-            let turns = freeMove ? turnarounds(raw) : []
-            let glide = freeMove && (distance >= 0.012 || !turns.isEmpty)
+            let steady = stabilize && !dwelling && observed.isDragging == false
+                && repeatedCorrections(raw[...], tolerance: freeArrow ? 0.028 : 0.014)
+            let turns = freeMove && !steady ? turnarounds(raw) : []
+            let glide = (steady && distance < 0.04) || (freeMove && (distance >= 0.012 || !turns.isEmpty))
             let clock = glide && turns.isEmpty ? glideClock(raw, sigma: sigma) : []
             if dragging {
                 for point in raw where output.last?.time != point.time { output.append(point) }
@@ -432,11 +531,21 @@ public enum CursorMotion {
                 let startX = a.x - path[0].x, startY = a.y - path[0].y
                 let endX = b.x - path[path.count - 1].x, endY = b.y - path[path.count - 1].y
                 let reach = min(duration, max(0.12, 3 * width))
+                var progress = 0.0
                 for index in path.indices {
                     let left = 1 - TimelineMath.smootherStep((path[index].time - a.time) / reach)
                     let right = 1 - TimelineMath.smootherStep((b.time - path[index].time) / reach)
                     path[index].x = (path[index].x + left * startX + right * endX).clamped(to: 0...1)
                     path[index].y = (path[index].y + left * startY + right * endY).clamped(to: 0...1)
+                    // Keep the filtered pace through links, text fields and
+                    // long sweeps, removing only lateral noise and rewinds.
+                    if steady && distance >= 0.04 {
+                        let vx = b.x - a.x, vy = b.y - a.y
+                        let dot = (path[index].x - a.x) * vx + (path[index].y - a.y) * vy
+                        progress = (dot / (distance * distance)).clamped(to: progress...1)
+                        path[index].x = a.x + vx * progress
+                        path[index].y = a.y + vy * progress
+                    }
                 }
             }
             path[0] = a

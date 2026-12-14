@@ -5,7 +5,7 @@ import Foundation
 /// Numeric regressions for intent-preserving pointer finishing. Synthetic inputs
 /// deliberately separate hand wobble from actions whose path is product content.
 func cursorStabilityFailures() -> [String] {
-    var failures: [String] = cursorPanFailures() + cursorTimingFailures()
+    var failures: [String] = cursorPanFailures() + cursorTimingFailures() + cursorTremorFailures()
     func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
         if !condition() { failures.append("cursor stability: " + message) }
     }
